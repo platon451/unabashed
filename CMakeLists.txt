@@ -60,8 +60,7 @@ else()
   message(FATAL_ERROR "unabashed builds for Linux, macOS and Windows")
 endif()
 
-set(UNABASHED_FLAGS -fno-exceptions -fno-rtti -fno-threadsafe-statics
-                    -fno-asynchronous-unwind-tables)
+set(UNABASHED_FLAGS -fno-exceptions -fno-rtti -fno-threadsafe-statics)
 
 add_library(libunabashed OBJECT libunabashed_${UNABASHED_OS}.cpp)
 add_library(unabashed::unabashed ALIAS libunabashed)

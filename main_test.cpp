@@ -86,9 +86,8 @@ static OsVtable const *osvtable(Os *os)
     return os->vt ? os->vt : &vosvtable;
 }
 
-// Test-only: where os_oom lands. Not libc's longjmp: on x64 Windows it
-// unwinds by SEH, and these builds have no unwind tables, which Windows
-// on Arm's x64 emulation refuses (STATUS_BAD_FUNCTION_TABLE).
+// Test-only: where os_oom lands, by the project's own jmpset/jmpback,
+// which never unwinds, as the core's escapes do.
 static JmpBuf *oomjmp;
 
 [[noreturn]] static void os_oom()
