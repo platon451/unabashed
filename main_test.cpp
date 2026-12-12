@@ -11,7 +11,6 @@
 //
 // This is free and unencumbered software released into the public domain.
 #include <dirent.h>
-#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,12 +86,15 @@ static OsVtable const *osvtable(Os *os)
     return os->vt ? os->vt : &vosvtable;
 }
 
-static jmp_buf *oomjmp;  // test-only: where os_oom lands
+// Test-only: where os_oom lands. Not libc's longjmp: on x64 Windows it
+// unwinds by SEH, and these builds have no unwind tables, which Windows
+// on Arm's x64 emulation refuses (STATUS_BAD_FUNCTION_TABLE).
+static JmpBuf *oomjmp;
 
 [[noreturn]] static void os_oom()
 {
     if (oomjmp) {
-        longjmp(*oomjmp, 1);
+        jmpback(*oomjmp);
     }
     fprintf(stderr, "tests: unexpected out of memory\n");
     __builtin_trap();
@@ -1056,10 +1058,10 @@ static void test_arena(Test *t)
     alloc<u8>(&a, (iz)1<<20);
     expectint(t, "arena grew", a.end - (byte *)a.mem > (iz)1<<20, 1);
 
-    jmp_buf jb;
+    JmpBuf jb;
     i32 hit = 0;
     oomjmp = &jb;
-    if (!setjmp(jb)) {
+    if (!jmpset(jb)) {
         alloc<u8>(&a, (iz)1<<20);
     } else {
         hit = 1;
