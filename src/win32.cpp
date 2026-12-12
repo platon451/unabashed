@@ -4293,14 +4293,17 @@ static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
     // A program started with Ctrl-C ignored (noint) still takes
     // Ctrl-Break, which cannot be ignored that way, so for it a missed
     // Ctrl-Break counts: every program, when the shell itself started
-    // with Ctrl-C ignored, as in a process group of its own.
+    // with Ctrl-C ignored, as in a process group of its own. Not one
+    // that ignores SIGQUIT too, as an & job does, which a forked child
+    // would have survived.
+    b32 noquit = s->sigign>>2 & 1;
     i32 nctrl  = __atomic_load_n(&os->nctrl, __ATOMIC_SEQ_CST);
     i32 nbreak = __atomic_load_n(&os->nbreak, __ATOMIC_SEQ_CST);
     u64 grp    = __atomic_load_n(&os->siggrp, __ATOMIC_SEQ_CST);
     u64 quit   = (u64)1<<2;              // SIGQUIT (Ctrl-Break)
     u64 ctrls  = (u64)1<<1 | quit;       // and SIGINT
-    b32 unseen = noint ? nbreak!=os->nbreakseen || (grp & quit)
-                       : nctrl!=os->nctrlseen   || (grp & ctrls);
+    b32 unseen = noint ? !noquit && (nbreak!=os->nbreakseen || (grp & quit))
+                       : nctrl!=os->nctrlseen || (grp & ctrls);
     flags |= tojob || bgjob || ejob || unseen || self ? CREATE_SUSPENDED : 0;
     if (noint) SetConsoleCtrlHandler(0, 1);
     b32 ok = CreateProcessW(app.data, line.data, 0, 0, 1, flags, wenv.data,
@@ -4340,7 +4343,7 @@ static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
     } else if (ok && bgjob) {
         uz j = newjob(os, pi.process, 0);
         if (j) recordbgjob(os, pi.pid, j);
-        if (!unseen && __atomic_load_n(&os->nbreak, __ATOMIC_SEQ_CST)!=nbreak) {
+        if (!unseen && !noquit && __atomic_load_n(&os->nbreak, __ATOMIC_SEQ_CST)!=nbreak) {
             notemissedspawn(os, pi.process, pi.pid);  // noint: a Ctrl-Break, as above
         }
         if (!unseen) ResumeThread(pi.thread);
@@ -4351,7 +4354,7 @@ static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
         if (__atomic_load_n(&os->nctrl, __ATOMIC_SEQ_CST) != nctrl) {
             notemissedspawn(os, pi.process, pi.pid);
         }
-    } else if (ok && __atomic_load_n(&os->nbreak, __ATOMIC_SEQ_CST)!=nbreak) {
+    } else if (ok && !noquit && __atomic_load_n(&os->nbreak, __ATOMIC_SEQ_CST)!=nbreak) {
         notemissedspawn(os, pi.process, pi.pid);  // noint: a Ctrl-Break, as above
     } else if (ejob) {
         CloseHandle(ejob);
