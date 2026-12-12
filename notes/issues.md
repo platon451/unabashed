@@ -188,6 +188,13 @@ limits) and tools/ubhost.expect. Not yet fixed:
   }; f & wait` gives 0 where bash's wait gives 138: in the core's
   fiber levels, so under `tests --fibers` too (t/exec/1111, listed in
   tools/ubhost.expect). (2026-11-28)
+- Windows: a Ctrl-Break that comes after a program started with
+  Ctrl-C ignored is resumed and before it attaches to the console is
+  still missed, so it runs on where a forked child would have had it.
+  startproc catches one up to CreateProcess's return, since the
+  program is still suspended (c118b9d, 238f1f3), but nothing guards
+  the start-up that follows. Prospero's soft stop of a command begun
+  5-10 ms before: about 13 of 20 caught on the ARM64 VM (2026-12-12).
 
 ## Test infrastructure
 
