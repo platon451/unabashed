@@ -680,6 +680,8 @@ struct Os {
                            // a read Ctrl-C may cancel
     i32        nctrl;      // atomic: Ctrl-C events so far
     i32        nctrlseen;  // nctrl when the core last took siggrp
+    i32        nbreak;     // atomic: those of them that were Ctrl-Break
+    i32        nbreakseen; // nbreak likewise
     u64        ctrlat;     // atomic: the last Ctrl-C's time (FILETIME)
     i32        recentlock; // atomic: guards recent
     b32        lateattach; // Windows 8: attach after CreateProcess
@@ -2860,6 +2862,7 @@ static b32 ctrlevent(Os *os, u32 type)
     }
     b32 watch = 0;
     if (sig != 1) {
+        if (sig == 3) __atomic_fetch_add(&os->nbreak, 1, __ATOMIC_SEQ_CST);
         __atomic_fetch_add(&os->nctrl, 1, __ATOMIC_SEQ_CST);
         watch = notemissed(os);
     }
@@ -4287,10 +4290,17 @@ static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
     // its forked child would have had it: it is ended before it runs.
     // That also covers a Ctrl-C between the core's last look and here,
     // a window long enough on a slow machine to start a whole program.
+    // A program started with Ctrl-C ignored (noint) still takes
+    // Ctrl-Break, which cannot be ignored that way, so for it a missed
+    // Ctrl-Break counts: every program, when the shell itself started
+    // with Ctrl-C ignored, as in a process group of its own.
     i32 nctrl  = __atomic_load_n(&os->nctrl, __ATOMIC_SEQ_CST);
-    u64 ctrls  = (u64)1<<1 | (u64)1<<2;  // SIGINT, SIGQUIT (Ctrl-Break)
-    b32 unseen = !noint && (nctrl!=os->nctrlseen ||
-                 (__atomic_load_n(&os->siggrp, __ATOMIC_SEQ_CST) & ctrls));
+    i32 nbreak = __atomic_load_n(&os->nbreak, __ATOMIC_SEQ_CST);
+    u64 grp    = __atomic_load_n(&os->siggrp, __ATOMIC_SEQ_CST);
+    u64 quit   = (u64)1<<2;              // SIGQUIT (Ctrl-Break)
+    u64 ctrls  = (u64)1<<1 | quit;       // and SIGINT
+    b32 unseen = noint ? nbreak!=os->nbreakseen || (grp & quit)
+                       : nctrl!=os->nctrlseen   || (grp & ctrls);
     flags |= tojob || bgjob || ejob || unseen || self ? CREATE_SUSPENDED : 0;
     if (noint) SetConsoleCtrlHandler(0, 1);
     b32 ok = CreateProcessW(app.data, line.data, 0, 0, 1, flags, wenv.data,
@@ -4338,6 +4348,9 @@ static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
         if (__atomic_load_n(&os->nctrl, __ATOMIC_SEQ_CST) != nctrl) {
             notemissedspawn(os, pi.process, pi.pid);
         }
+    } else if (ok && __atomic_load_n(&os->nbreak, __ATOMIC_SEQ_CST)!=nbreak) {
+        notemissedspawn(os, pi.process, pi.pid);  // noint: a Ctrl-Break, as above
+        if (ejob) CloseHandle(ejob);
     } else if (ejob) {
         CloseHandle(ejob);
     }
@@ -4572,7 +4585,8 @@ static u64 plt_sigpending(Os *os)
 static u64 plt_siggroup(Os *os)
 {
     u64 r = __atomic_exchange_n(&os->siggrp, (u64)0, __ATOMIC_SEQ_CST);
-    os->nctrlseen = __atomic_load_n(&os->nctrl, __ATOMIC_SEQ_CST);
+    os->nctrlseen  = __atomic_load_n(&os->nctrl, __ATOMIC_SEQ_CST);
+    os->nbreakseen = __atomic_load_n(&os->nbreak, __ATOMIC_SEQ_CST);
     return r;
 }
 
