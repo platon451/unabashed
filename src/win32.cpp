@@ -4340,6 +4340,9 @@ static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
     } else if (ok && bgjob) {
         uz j = newjob(os, pi.process, 0);
         if (j) recordbgjob(os, pi.pid, j);
+        if (!unseen && __atomic_load_n(&os->nbreak, __ATOMIC_SEQ_CST)!=nbreak) {
+            notemissedspawn(os, pi.process, pi.pid);  // noint: a Ctrl-Break, as above
+        }
         if (!unseen) ResumeThread(pi.thread);
     } else if (ok && !noint) {
         uz j = tojob ? newjob(os, pi.process, 0) : 0;
@@ -4350,7 +4353,6 @@ static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
         }
     } else if (ok && __atomic_load_n(&os->nbreak, __ATOMIC_SEQ_CST)!=nbreak) {
         notemissedspawn(os, pi.process, pi.pid);  // noint: a Ctrl-Break, as above
-        if (ejob) CloseHandle(ejob);
     } else if (ejob) {
         CloseHandle(ejob);
     }
