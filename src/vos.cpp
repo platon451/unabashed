@@ -2527,25 +2527,24 @@ static void vput(u8 *p, u64 x, i32 n)
 // A minimal PE image for a fake, as pesniff reads them: headers, a
 // .text section holding the vos mark and the program number, .idata
 // importing one DLL, and our own .unabash section when ours is set.
-// Machine 0x14c makes a PE32 image, others PE32+.
-static Str vpeimage(Arena *a, i32 machine, Str dll, b32 ours, i32 prog)
+// All installed programs in the Windows tree are x64 PE32+ images.
+static Str vpeimage(Arena *a, Str dll, b32 ours, i32 prog)
 {
     u8 *img = alloc<u8>(a, VPEIMAGE);
-    b32 pe64 = machine != 0x14c;
     img[0] = 'M';
     img[1] = 'Z';
     iz pe = 0x80;
     vput(img+0x3c, pe, 4);
     vput(img+pe, 0x4550, 4);
     i32 nsect   = ours ? 3 : 2;
-    i32 optsize = pe64 ? 240 : 224;
-    vput(img+pe+4,  (u64)machine, 2);
+    i32 optsize = 240;
+    vput(img+pe+4,  0x8664, 2);  // AMD64
     vput(img+pe+6,  (u64)nsect, 2);
     vput(img+pe+20, (u64)optsize, 2);
-    vput(img+pe+22, 0x0102, 2);  // executable, 32-bit words
+    vput(img+pe+22, 0x0022, 2);  // executable, large address aware
     iz opt  = pe + 24;
-    iz dirs = opt + (pe64 ? 112 : 96);
-    vput(img+opt, pe64 ? 0x20b : 0x10b, 2);
+    iz dirs = opt + 112;
+    vput(img+opt, 0x20b, 2);
     vput(img+opt+60, 0x400, 4);  // SizeOfHeaders
     vput(img+opt+68, 3, 2);      // console subsystem
     vput(img+dirs-4, 16, 4);     // NumberOfRvaAndSizes
@@ -4112,12 +4111,12 @@ static void vinstall(Vos *v, Str dir, Str name, i32 prog)
     n->cap  = VIMAGE;
 }
 
-static VNode *vinstallpe(Vos *v, Str dir, Str name, i32 prog, i32 machine, Str dll, b32 ours)
+static VNode *vinstallpe(Vos *v, Str dir, Str name, i32 prog, Str dll, b32 ours)
 {
     VNode *d = vmkdirs(v, dir);
     VNode *n = vnew(v, d, name, FT_FILE, 0755);
     n->prog = prog + 1;
-    n->data = vpeimage(&v->a, machine, dll, ours, prog+1);
+    n->data = vpeimage(&v->a, dll, ours, prog+1);
     n->cap  = n->data.len;
     return n;
 }
@@ -4130,13 +4129,12 @@ static VNode *vputfile(Vos *v, Str dir, Str name, Str data)
 }
 
 // The Windows tree: drives C: and D:, cmd.exe in C:/Windows/System32,
-// w64devkit in C:/w64 (busybox, its alias stubs, argv and argv32, and
+// w64devkit in C:/w64 (busybox, its alias stubs, argv, and
 // the shell as sh.exe), an MSYS2 install in C:/msys (the shell as
 // bash.exe, the other fakes as MSYS2 programs), a profile with TEMP in
 // C:/Users/oracle, and the working directory C:/work.
 static void vwintree(Vos *v)
 {
-    enum { X64 = 0x8664, I386 = 0x14c };
     vmkdirs(v, "D:");
     vmkdirs(v, "C:/work");
     vmkdirs(v, "C:/Users/oracle/AppData/Local/Temp");
@@ -4152,26 +4150,25 @@ static void vwintree(Vos *v)
         Str name = v->fakes[i].name;
         Str exe  = concat(&v->a, name, ".exe");
         if (name == "bash") {
-            vinstallpe(v, "C:/msys/usr/bin", "bash.exe", i, X64, "kernel32.dll", 1);
-            vinstallpe(v, "C:/w64/bin", "sh.exe", i, X64, "kernel32.dll", 1);
+            vinstallpe(v, "C:/msys/usr/bin", "bash.exe", i, "kernel32.dll", 1);
+            vinstallpe(v, "C:/w64/bin", "sh.exe", i, "kernel32.dll", 1);
         } else if (name == "argv") {
-            vinstallpe(v, "C:/w64/bin", "argv.exe", i, X64, "msvcrt.dll", 0);
-            vinstallpe(v, "C:/w64/bin", "argv32.exe", i, I386, "msvcrt.dll", 0);
+            vinstallpe(v, "C:/w64/bin", "argv.exe", i, "msvcrt.dll", 0);
             // small and CRT-free, but no stub: as u-config or cc.exe
-            vinstallpe(v, "C:/w64/bin", "argvk.exe", i, X64, "kernel32.dll", 0);
+            vinstallpe(v, "C:/w64/bin", "argvk.exe", i, "kernel32.dll", 0);
         } else if (name == "busybox") {
-            vinstallpe(v, "C:/w64/bin", "busybox.exe", i, X64, "msvcrt.dll", 0);
+            vinstallpe(v, "C:/w64/bin", "busybox.exe", i, "msvcrt.dll", 0);
         } else if (name == "burn") {
-            vinstallpe(v, "C:/w64/bin", "burn.exe", i, X64, "kernel32.dll", 0);
+            vinstallpe(v, "C:/w64/bin", "burn.exe", i, "kernel32.dll", 0);
         } else if (name == "clipctl") {
-            vinstallpe(v, "C:/w64/bin", "clipctl.exe", i, X64, "kernel32.dll", 0);
+            vinstallpe(v, "C:/w64/bin", "clipctl.exe", i, "kernel32.dll", 0);
         } else if (name == "cmd") {
-            vinstallpe(v, "C:/Windows/System32", "cmd.exe", i, X64, "ucrtbase.dll", 0);
+            vinstallpe(v, "C:/Windows/System32", "cmd.exe", i, "ucrtbase.dll", 0);
         } else if (!v->fakes[i].win && name!="recho" && name!="zecho"
                    && name!="printenv" && name!="xcase") {
-            vinstallpe(v, "C:/msys/usr/bin", exe, i, X64, "msys-2.0.dll", 0);
+            vinstallpe(v, "C:/msys/usr/bin", exe, i, "msys-2.0.dll", 0);
             if (alias >= 0) {
-                VNode *n = vinstallpe(v, "C:/w64/bin", exe, alias, X64, "kernel32.dll", 0);
+                VNode *n = vinstallpe(v, "C:/w64/bin", exe, alias, "kernel32.dll", 0);
                 Str    w = Str("could not start busybox.exe");  // spawn.cpp's bbstub
                 copybytes(n->data.data+0x800, w.data, w.len);
             }

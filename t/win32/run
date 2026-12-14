@@ -64,27 +64,16 @@ cp "$shell" "$bin/unabashed.exe" || exit 2
 U=$bin/unabashed.exe
 export U
 
-# For 014-spawn: tools/argv.cpp's builds, one importing a missing DLL,
-# the 32-bit shell beside the 64-bit one, and busybox
-for v in argv:g++ argv32:i686-w64-mingw32-g++; do
-    exe=$bin/${v%%:*}.exe
-    if [ ! -e "$exe" ] || [ "$root/tools/argv.cpp" -nt "$exe" ]; then
-        ${v#*:} -std=c++20 -municode -O2 -s -o "$exe" \
-            "$root/tools/argv.cpp" || exit 2
-    fi
-done
+# For 014-spawn and 015-fds: argv, a missing-DLL test and busybox
+if [ ! -e "$bin/argv.exe" ] || [ "$root/tools/argv.cpp" -nt "$bin/argv.exe" ]; then
+    g++ -std=c++20 -municode -O2 -s -o "$bin/argv.exe" "$root/tools/argv.cpp" || exit 2
+fi
 if [ ! -e "$bin/nodll.exe" ]; then
     printf 'LIBRARY nosuch.dll\nEXPORTS\nnosuch\n' >"$bin/nosuch.def"
     printf 'int nosuch(void);\nint main(void) { return nosuch(); }\n' >"$bin/nodll.c"
     dlltool -d "$bin/nosuch.def" -l "$bin/libnosuch.a" &&
     cc -o "$bin/nodll.exe" "$bin/nodll.c" "$bin/libnosuch.a" || exit 2
 fi
-# The shell's 32-bit build beside it, X32.exe for X.exe (unabashed32.exe,
-# ubhost32.exe), or the shell itself when it is one
-U32=${shell%.exe}
-case $U32 in *32) ;; *) U32=${U32}32 ;; esac
-U32=$U32.exe
-[ -f "$U32" ] && cp "$U32" "$bin/unabashed32.exe"
 BIN=$bin
 BB=$(command -v busybox)
 export BIN BB

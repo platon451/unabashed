@@ -73,13 +73,9 @@ msys_init() {
         cc -nostartfiles -o "$bin/sandbox.exe" "$root/tools/sandbox.cpp" \
            -ladvapi32 || exit 2
     fi
-    for v in argv:g++ argv32:i686-w64-mingw32-g++; do
-        exe=$bin/${v%%:*}.exe
-        if [ ! -e "$exe" ] || [ "$root/tools/argv.cpp" -nt "$exe" ]; then
-            ${v#*:} -std=c++20 -municode -O2 -s -o "$exe" \
-                "$root/tools/argv.cpp" || exit 2
-        fi
-    done
+    if [ ! -e "$bin/argv.exe" ] || [ "$root/tools/argv.cpp" -nt "$bin/argv.exe" ]; then
+        g++ -std=c++20 -municode -O2 -s -o "$bin/argv.exe" "$root/tools/argv.cpp" || exit 2
+    fi
 
     # A fresh install tree rooted at WORK/inst: the shell under test as
     # usr/bin/bash.exe, and an fstab lending it Git's programs and
@@ -105,12 +101,6 @@ msys_init() {
     sysroot=${SYSTEMROOT:-'C:\Windows'}
     w64=$(msys_abs "$(dirname "$(command -v cc)")/..") || exit 2
     msys_normscript >"$work/norm.sed"
-    # A 32-bit shell names its architecture i686 (MACHTYPE, HOSTTYPE)
-    # where the 64-bit Git Bash recorded x86_64
-    pe=$(od -A n -t u4 -j 60 -N 4 "$1" | tr -d ' ')
-    if [ "$(od -A n -t x2 -j $((pe + 4)) -N 2 "$1" | tr -d ' ')" = 014c ]; then
-        echo 's|i686|x86_64|g' >>"$work/norm.sed"
-    fi
 }
 
 # msys_spellings TOKEN DIR: "LEN TOKEN LITERAL" for each spelling of DIR

@@ -1,6 +1,6 @@
 # vos
 # Native programs on PATH: also listed without .exe; others keep theirs
-type argv argv32
+type argv
 command -v argv
 type -P argv.exe
 type cc

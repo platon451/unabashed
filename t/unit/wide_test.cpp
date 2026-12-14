@@ -15,8 +15,8 @@
 //
 // --real sniffs real binaries, read-only, on Windows: cmd.exe, Git's
 // usr/bin/ls.exe ($GITBASH's directory), w64devkit's busybox.exe and
-// echo.exe alias stub (found on PATH), and unabashed.exe and
-// unabashed32.exe in UNABASHED_DIR (default ".").
+// echo.exe alias stub (found on PATH), and unabashed.exe in
+// UNABASHED_DIR (default ".").
 //
 // Golden escapes: ^t ^n ^r ^v ^f ^^, ^xHH for a byte, ^lN; for N a's.
 //
@@ -992,9 +992,6 @@ static void real(Arena scratch, char *dir)
     snprintf(buf, sizeof(buf), "%s/unabashed.exe", dir);
     sniffreal(scratch, buf,
               "machine=8664 subsystem=3 width=8 crt=none posix=- ours");
-    snprintf(buf, sizeof(buf), "%s/unabashed32.exe", dir);
-    sniffreal(scratch, buf,
-              "machine=014c subsystem=3 width=4 crt=none posix=- ours");
 }
 
 

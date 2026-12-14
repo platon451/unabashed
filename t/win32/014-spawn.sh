@@ -1,6 +1,6 @@
 # Spawning real programs by kind (M5a step 7), from the msys persona
 # (WORKDIR/bin/unabashed.exe) and the native one (a copy as sh.exe):
-# MSVCRT programs of both widths from both shell widths, batch files
+# MSVCRT argument quoting in both modes, batch files
 # through the real cmd.exe, shebangs to busybox, exec with kill-on-close,
 # and a program missing a DLL. (MSYS2 programs cannot start under this
 # sandbox's token: t/msys covers them.) Paths are normalized: @D the
@@ -22,13 +22,11 @@ norm() {
         printf '%s\n' "$l"
     done
 }
-cp "$BIN/argv.exe" "$BIN/argv32.exe" "$BIN/nodll.exe" .
+cp "$BIN/argv.exe" "$BIN/nodll.exe" .
 cp "$U" sh.exe
 
-echo "== widths"
-for s in "$U" "$BIN/unabashed32.exe"; do
-    "$s" -c './argv "a b" "q\"q" "" "x\\" /c/x "*"; ./argv32 "a\\\"b"' 2>&1 | norm
-done
+echo "== quoting"
+"$U" -c './argv "a b" "q\"q" "" "x\\" /c/x "*"; ./argv "a\\\"b"' 2>&1 | norm
 ./sh.exe -c './argv "a b" /c/x "*"' 2>&1 | norm
 
 echo "== batch"
@@ -64,7 +62,7 @@ kill -9 "$(<opid)"
 "$BB" sed 's/: line [0-9]*: *[0-9]* Killed */: Killed /' killed
 "$BB" sleep 4
 [ -e late ] && echo "survived" || echo "died with the shell"
-"$U" -c 'exec ./argv32 exec' | norm
+"$U" -c 'exec ./argv exec' | norm
 "$U" -c 'exec "$BB" sh -c "exit 5"'
 echo "status $?"
 
