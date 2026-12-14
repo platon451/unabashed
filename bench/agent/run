@@ -49,6 +49,8 @@ case $work in
 "$root"|"$root"/*) echo "$0: WORKDIR must be outside the repository" >&2; exit 2 ;;
 esac
 gitroot=$(msys_abs "$(dirname "$gitbash")/../..") || exit 2
+gitbin=$gitroot/mingw64/bin
+if [ ! -f "$gitbin/git.exe" ]; then gitbin=$gitroot/ucrt64/bin; fi
 w64=$(msys_abs "$(dirname "$(command -v cc)")/..") || exit 2
 sysroot=${SYSTEMROOT:-'C:\Windows'}
 # The sandbox labels its directory Low, and a program started from a
@@ -74,7 +76,7 @@ win() { printf '%s' "$1" | tr / '\\'; }
 
 # drive MODE: run the driver in the sandbox, print its output
 drive() {
-    path=$(win "$gitroot/mingw64/bin;$gitroot/usr/bin;$w64/bin;$sysroot/System32")
+    path=$(win "$gitbin;$gitroot/usr/bin;$w64/bin;$sysroot/System32")
     "$work/bin/sandbox.exe" -L -t 600 -p 64 \
         -E "PATH=$path" -E "SYSTEMROOT=$sysroot" \
         -E "COMSPEC=$sysroot\\System32\\cmd.exe" \
@@ -82,7 +84,7 @@ drive() {
         -E "TMP=$(win "$run/tmp")" -E LANG=C -E TZ=UTC \
         -E GIT_CONFIG_NOSYSTEM=1 \
         -E "BENCH=$bench" -E "SHELLEXE=$shell" -E "FLOOREXE=$work/bin/argv.exe" \
-        -E "U=$gitroot/usr/bin" -E "M=$gitroot/mingw64/bin" \
+        -E "U=$gitroot/usr/bin" -E "M=$gitbin" \
         -E "REPO=$run/repo" -E "REPOU=$(posix "$run/repo")" \
         -E "SNAPU=$(posix "$run/snapshot.sh")" \
         -E "CWDU=$(posix "$run/tmp/claude-cwd")" \
