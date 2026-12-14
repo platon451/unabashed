@@ -1,4 +1,4 @@
-// Win32 platform layer: no CRT, no headers, runs on Windows XP and later
+// Win32 platform layer for Windows x64: no CRT, no headers
 // A root includes the core, then this module, then its startup code
 // (main_win32.cpp for the executable).
 //
@@ -179,13 +179,13 @@ struct StartupInfo {  // STARTUPINFOW
     uz   output;
     uz   error;
 };
-static_assert(sizeof(StartupInfo) == (sizeof(void *)==8 ? 104 : 68));
+static_assert(sizeof(StartupInfo) == 104);
 
 struct StartupInfoEx {  // STARTUPINFOEXW
     StartupInfo si;
     void       *attrs;
 };
-static_assert(sizeof(StartupInfoEx) == (sizeof(void *)==8 ? 112 : 72));
+static_assert(sizeof(StartupInfoEx) == 112);
 
 struct JobLimits {  // JOBOBJECT_EXTENDED_LIMIT_INFORMATION
     i64 proctime, jobtime;
@@ -197,7 +197,7 @@ struct JobLimits {  // JOBOBJECT_EXTENDED_LIMIT_INFORMATION
     u64 io[6];
     uz  procmem, jobmem, peakprocmem, peakjobmem;
 };
-static_assert(sizeof(JobLimits) == (sizeof(void *)==8 ? 144 : 112));
+static_assert(sizeof(JobLimits) == 144);
 
 struct JobPort {  // JOBOBJECT_ASSOCIATE_COMPLETION_PORT
     uz key;
@@ -591,11 +591,10 @@ struct PipeLocalInfo {  // FILE_PIPE_LOCAL_INFORMATION
 
 using NtQueryInformationFileFn = i32 (__stdcall *)(uz, IoStatusBlock *, void *, u32, i32);
 using NtQueryInformationProcessFn = i32 (__stdcall *)(uz, i32, void *, u32, u32 *);
-using NtWow64ReadFn = i32 (__stdcall *)(uz, u64, void *, u64, u64 *);
 
 // The signal channel (notes/m5b.md, step 6): every shell maps a
-// section named for its pid, where another of our shells (32- or
-// 64-bit alike) sets signals for it, and sets an event named likewise.
+// section named for its pid, where another of our shells sets signals
+// for it, and sets an event named likewise.
 enum : u32 { CHANMAGIC = 0x75736967 };  // "usig"
 
 struct ChanSig {
@@ -633,11 +632,6 @@ struct Os {
     void (__stdcall *now)(Filetime *);  // precise clock where available
     NtQueryInformationFileFn queryfile;  // ntdll, resolved at run time
     NtQueryInformationProcessFn queryproc;  // ntdll, likewise
-    // A 32-bit build on 64-bit Windows (WOW64): ntdll's calls that read
-    // a 64-bit process's memory, else null
-    NtQueryInformationProcessFn queryproc64;
-    NtWow64ReadFn               read64;
-    b32 (__stdcall *iswow64)(uz, b32 *);  // IsWow64Process, XP SP2
     Str  exe;  // this program, for self-spawning (os_spawn with an image)
     b32  (__stdcall *cancelsync)(uz);    // CancelSynchronousIo, Vista
     // RtlGenRandom (XP), from advapi32 when entropy is first wanted, so
@@ -2132,32 +2126,16 @@ static b32 exited(uz proc)
     return !WaitForSingleObject(proc, 0);
 }
 
-// Another process's memory, read as its own bitness lays it out: from
-// a WOW64 build, a 64-bit process's through ntdll's Wow64 calls (its
-// addresses may lie past 4 GiB, and its PEB is not the one
-// NtQueryInformationProcess reports).
+// The native PEB returned to an x64 caller.
 struct Remote {
     uz  proc;
     u64 peb;     // 0 if unknown
-    b32 wide;    // 64-bit pointers
-    b32 via64;   // read with Os.read64
 };
 
 static Remote remote(Os *os, uz proc)
 {
     Remote r = {};
     r.proc = proc;
-    r.wide = sizeof(uz) == 8;
-    b32 wow64 = 1;
-    if (os->queryproc64 && os->iswow64(proc, &wow64) && !wow64) {
-        u64 pbi[6] = {};  // PROCESS_BASIC_INFORMATION64
-        if (!os->queryproc64(proc, 0, pbi, sizeof(pbi), 0)) {
-            r.peb   = pbi[1];
-            r.wide  = 1;
-            r.via64 = 1;
-        }
-        return r;
-    }
     uz pbi[6] = {};  // PROCESS_BASIC_INFORMATION
     if (os->queryproc && !os->queryproc(proc, 0, pbi, sizeof(pbi), 0)) {
         r.peb = pbi[1];
@@ -2165,30 +2143,24 @@ static Remote remote(Os *os, uz proc)
     return r;
 }
 
-static b32 rread(Os *os, Remote *r, u64 addr, void *buf, iz len)
+static b32 rread(Remote *r, u64 addr, void *buf, iz len)
 {
     if (!addr) return 0;
-    if (r->via64) {
-        u64 n = 0;
-        return !os->read64(r->proc, addr, buf, (u64)len, &n) && n==(u64)len;
-    }
     iz n = 0;
     return ReadProcessMemory(r->proc, (void *)(uz)addr, buf, len, &n) && n==len;
 }
 
 // The pointer at addr in the process, 0 if unknown.
-static u64 rptr(Os *os, Remote *r, u64 addr)
+static u64 rptr(Remote *r, u64 addr)
 {
     u64 v = 0;
-    u32 v32 = 0;
-    if (r->wide) return rread(os, r, addr, &v, 8) ? v : 0;
-    return rread(os, r, addr, &v32, 4) ? v32 : 0;
+    return rread(r, addr, &v, sizeof(v)) ? v : 0;
 }
 
 // The pointer in slot i of a process's PEB, 0 if unknown.
-static u64 pebslot(Os *os, Remote *r, iz i)
+static u64 pebslot(Remote *r, iz i)
 {
-    return r->peb ? rptr(os, r, r->peb + (u64)(i*(r->wide ? 8 : 4))) : 0;
+    return r->peb ? rptr(r, r->peb + (u64)i*sizeof(uz)) : 0;
 }
 
 // A process's id from its handle (GetProcessId is XP SP1), 0 if unknown.
@@ -2206,21 +2178,21 @@ static i32 procpid(Os *os, uz proc)
 static b32 consoleimage(Os *os, uz proc)
 {
     Remote r    = remote(os, proc);
-    u64    base = pebslot(os, &r, 2);  // ImageBaseAddress
+    u64    base = pebslot(&r, 2);  // ImageBaseAddress
     if (!base) return 0;
     i32 nt = 0;  // IMAGE_DOS_HEADER.e_lfanew
-    if (!rread(os, &r, base+0x3c, &nt, 4) || nt<0) return 0;
+    if (!rread(&r, base+0x3c, &nt, 4) || nt<0) return 0;
     c16 subsystem = 0;  // IMAGE_OPTIONAL_HEADER.Subsystem, PE32 or PE32+
-    if (!rread(os, &r, base+(u64)nt+0x5c, &subsystem, 2)) return 0;
+    if (!rread(&r, base+(u64)nt+0x5c, &subsystem, 2)) return 0;
     return subsystem == 3;  // IMAGE_SUBSYSTEM_WINDOWS_CUI
 }
 
-// Offsets in RTL_USER_PROCESS_PARAMETERS, by pointer width
+// Offsets in x64 RTL_USER_PROCESS_PARAMETERS
 enum : iz {
     PARAMS_FLAGS = 8,
+    PARAMS_CONSOLEFLAGS = 0x18,
+    PARAMS_IMAGEPATH = 0x60,
 };
-static iz paramsconsoleflags(b32 wide) { return wide ? 0x18 : 0x14; }
-static iz paramsimagepath(b32 wide)    { return wide ? 0x60 : 0x38; }
 
 struct Ustr {  // UNICODE_STRING
     c16  len;  // bytes
@@ -2234,9 +2206,9 @@ struct Ustr {  // UNICODE_STRING
 static b32 ignoresctrlc(Os *os, uz proc)
 {
     Remote r      = remote(os, proc);
-    u64    params = pebslot(os, &r, 4);  // ProcessParameters
+    u64    params = pebslot(&r, 4);  // ProcessParameters
     u32    flags  = 0;
-    return rread(os, &r, params+(u64)paramsconsoleflags(r.wide), &flags, 4) && flags&1;
+    return rread(&r, params+PARAMS_CONSOLEFLAGS, &flags, 4) && flags&1;
 }
 
 static i32 foldpath(c16 c)
@@ -2250,24 +2222,23 @@ static i32 foldpath(c16 c)
 static b32 sameimage(Os *os, uz proc)
 {
     Remote r      = remote(os, proc);
-    u64    params = pebslot(os, &r, 4);  // ProcessParameters
+    u64    params = pebslot(&r, 4);  // ProcessParameters
     u32    flags  = 0;
     c16    len    = 0;  // UNICODE_STRING.Length, bytes
     if (!os->selflen || !params) return 0;
-    if (r.wide != (sizeof(uz)==8)) return 0;  // another build
-    u64 at = params + (u64)paramsimagepath(r.wide);
-    if (!rread(os, &r, params+PARAMS_FLAGS, &flags, 4) ||
-        !rread(os, &r, at, &len, 2) || len/2!=os->selflen) {
+    u64 at = params + PARAMS_IMAGEPATH;
+    if (!rread(&r, params+PARAMS_FLAGS, &flags, 4) ||
+        !rread(&r, at, &len, 2) || len/2!=os->selflen) {
         return 0;
     }
-    u64 data = rptr(os, &r, at + (r.wide ? 8 : 4));  // .Buffer
+    u64 data = rptr(&r, at + 8);  // .Buffer
     if (!(flags & 1)) {  // not yet normalized: an offset from params
         data += params;
     }
     for (i32 i = 0; i < os->selflen; i += 64) {
         c16 buf[64];
         i32 len = os->selflen-i<64 ? os->selflen-i : 64;
-        if (!rread(os, &r, data+2*(u64)i, buf, 2*len)) return 0;
+        if (!rread(&r, data+2*(u64)i, buf, 2*len)) return 0;
         for (i32 k = 0; k < len; k++) {
             if (foldpath(buf[k]) != foldpath(os->self[i+k])) return 0;
         }
@@ -2281,7 +2252,7 @@ static b32 sameimage(Os *os, uz proc)
 static b32 starting(Os *os, uz proc)
 {
     Remote r     = remote(os, proc);
-    u64    flags = pebslot(os, &r, 10);  // CrossProcessFlags
+    u64    flags = pebslot(&r, 10);  // CrossProcessFlags
     return flags>>1 & 1;
 }
 
@@ -2298,7 +2269,7 @@ static i32 endmissed(Os *os, uz proc)
     if (ignoresctrlc(os, proc)) return END_SPARED;
     for (i64 end = ticks() + os->youngticks/2; !exited(proc) && ticks()<end;) {
         Remote r = remote(os, proc);
-        if (pebslot(os, &r, 3)) {  // Ldr
+        if (pebslot(&r, 3)) {  // Ldr
             if (ignoresctrlc(os, proc)) return END_SPARED;
             TerminateProcess(proc, 0xc000013a);
             WaitForSingleObject(proc, 1000);
@@ -2383,9 +2354,9 @@ static void setupjobs(Os *os)
     }
 
     Remote r      = remote(os, GetCurrentProcess());
-    byte  *params = (byte *)(uz)pebslot(os, &r, 4);
+    byte  *params = (byte *)(uz)pebslot(&r, 4);
     Ustr   path   = {};
-    if (params) __builtin_memcpy(&path, params+paramsimagepath(sizeof(uz)==8), sizeof(path));
+    if (params) __builtin_memcpy(&path, params+PARAMS_IMAGEPATH, sizeof(path));
     if (path.data && path.len/2<=countof(os->self)) {
         __builtin_memcpy(os->self, path.data, path.len);
         os->selflen = path.len / 2;
@@ -3996,7 +3967,6 @@ static Spawned libstartproc(Os *os, Arena scratch, Spawn *s, Str16 app,
 
     // The CRT blob, its handles patched inside the lock
     Str blob  = {};
-    i32 width = sizeof(void *)==4 ? 4 : slot;
     if (top > 3) {
         CrtFd *c = alloc<CrtFd>(&scratch, top);
         for (i32 fd = 3; fd < top; fd++) {
@@ -4007,7 +3977,7 @@ static Spawned libstartproc(Os *os, Arena scratch, Spawn *s, Str16 app,
             c[fd].flags  = CRTFD_OPEN | (type==FILE_TYPE_PIPE ? CRTFD_PIPE : 0) |
                            (type==FILE_TYPE_CHAR ? CRTFD_DEV : 0);
         }
-        blob = encodecrtfds(&scratch, c, top, width);
+        blob = encodecrtfds(&scratch, c, top, slot);
     }
     iz nblob = 0;
     for (i32 b = 0; b<4 && blob.len; b++) nblob |= (iz)blob[b] << (8*b);
@@ -4052,8 +4022,8 @@ static Spawned libstartproc(Os *os, Arena scratch, Spawn *s, Str16 app,
         if (fd>=3 && fd<nblob) {
             u64 h = dups[fd] ? (u64)dups[fd] : (u64)-1;
             if (!dups[fd]) blob[4+fd] = 0;
-            for (i32 b = 0; b < width; b++) {
-                blob[4 + nblob + fd*width + b] = (u8)(h >> (8*b));
+            for (i32 b = 0; b < slot; b++) {
+                blob[4 + nblob + fd*slot + b] = (u8)(h >> (8*b));
             }
         }
     }
@@ -4244,11 +4214,7 @@ static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
             c[fd].flags  = CRTFD_OPEN | (type==FILE_TYPE_PIPE ? CRTFD_PIPE : 0) |
                            (type==FILE_TYPE_CHAR ? CRTFD_DEV : 0);
         }
-        // A 32-bit parent always writes 4-byte slots: for a 64-bit
-        // child WOW64 widens them itself (zero-extended), and would
-        // widen 8-byte slots again (observed on Windows 11)
-        i32 width = sizeof(void *)==4 ? 4 : slot;
-        blob = encodecrtfds(&scratch, c, top, width);
+        blob = encodecrtfds(&scratch, c, top, slot);
     }
 
     // A closed descriptor is INVALID_HANDLE_VALUE, not null: a program
@@ -5097,13 +5063,6 @@ static void dynamics(Os *os)
         os->lateattach = 1;
     }
     os->queryproc = (NtQueryInformationProcessFn)dynamic(u"ntdll.dll", "NtQueryInformationProcess");
-    os->iswow64 = (b32 (__stdcall *)(uz, b32 *))dynamic(u"kernel32.dll", "IsWow64Process");
-    b32 wow64 = 0;
-    if (sizeof(uz)==4 && os->iswow64 && os->iswow64(GetCurrentProcess(), &wow64) && wow64) {
-        os->queryproc64 = (NtQueryInformationProcessFn)dynamic(u"ntdll.dll", "NtWow64QueryInformationProcess64");
-        os->read64      = (NtWow64ReadFn)dynamic(u"ntdll.dll", "NtWow64ReadVirtualMemory64");
-        if (!os->queryproc64 || !os->read64) os->queryproc64 = 0;
-    }
     os->xp = !dynamic(u"kernel32.dll", "GetTickCount64");  // Vista
     i32 conpid = 0;
     os->noconsole = !GetConsoleProcessList(&conpid, 1);

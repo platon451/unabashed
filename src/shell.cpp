@@ -679,7 +679,7 @@ struct EdRead {   // what read -e asks of the editor
 };
 
 // PCG64 (XSL RR 128/64): a 128-bit state and an odd increment that
-// selects the stream, as 64-bit halves (i686 has no 128-bit integer).
+// selects the stream, as 64-bit halves.
 struct Pcg {
     u64 lo, hi;
     u64 inclo, inchi;

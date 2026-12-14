@@ -1,6 +1,11 @@
 // Foundation: types, arenas, strings, buffers, maps, sorting
 // This is free and unencumbered software released into the public domain.
 
+#if defined(_WIN32) && !defined(__x86_64__)
+#error unabashed requires Windows x64
+#endif
+static_assert(sizeof(void *) == 8, "unabashed requires 64-bit pointers");
+
 using u8   = unsigned char;
 using b32  = decltype(0);
 using i32  = decltype(0);
@@ -46,13 +51,11 @@ void *operator new(uz, T *p) noexcept { return p; }
 
 // Unoptimized frames (the -O0 debug build, with UBSan) are several times
 // the size of optimized ones, so that the stack sizes and margins made
-// for those scale up, where 64-bit address space leaves room: a fiber's
-// stack is only reserved until used. The main thread's is the process's
-// (ulimit -s).
+// for those scale up. A fiber's stack is only reserved until used.
 #if __OPTIMIZE__
 enum : iz { STACKSCALE = 1 };
 #else
-enum : iz { STACKSCALE = sizeof(void *)==8 ? 8 : 1 };
+enum : iz { STACKSCALE = 8 };
 #endif
 
 // The stack a recursion over its input may use (a parse tree's walk, a

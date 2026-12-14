@@ -1980,15 +1980,14 @@ static Lib *libnew(ub_config const *c)
     if (p == MAP_FAILED) return 0;
     Lib *l = (Lib *)p;
     if (c) l->cfg = *c;
-    b32 wide = sizeof(void *) == 8;
     if (!l->cfg.spawnlock) l->cfg.spawnlock = defaultlock;
-    if (l->cfg.reserve <= 0) l->cfg.reserve = (iz)1 << (wide ? 34 : 26);
-    if (l->cfg.stack <= 0) l->cfg.stack = (iz)1 << (wide ? 24 : 23);
+    if (l->cfg.reserve <= 0) l->cfg.reserve = (iz)1 << 34;
+    if (l->cfg.stack <= 0) l->cfg.stack = (iz)1 << 24;
     l->cfg.stack = (l->cfg.stack + 0xffff) & -(iz)0x10000;
     l->memlimit = l->cfg.memlimit;
     if (!l->memlimit) {
         iz ram = (iz)sysconf(_SC_PHYS_PAGES) * (iz)sysconf(_SC_PAGESIZE);
-        iz max = wide ? (iz)1<<30 : (iz)1<<28;
+        iz max = (iz)1<<30;
         l->memlimit = ram>0 && ram/4<max ? ram/4 : max;
     } else if (l->memlimit < 0) {
         l->memlimit = -1;

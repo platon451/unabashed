@@ -1,17 +1,12 @@
-// Win32 platform layer: the executable, no CRT, no headers, runs on
-// Windows XP and later
+// Windows x64 executable, no CRT, no headers
 // $ g++ -std=c++20 -O2 -s -nostartfiles -static-libgcc
 //       -o unabashed.exe main_win32.cpp
-// The i686 build also takes -Wl,--large-address-aware (4 GiB on x64
-// Windows) and, for XP, subsystem version 5.01:
-// -Wl,--major-subsystem-version=5,--minor-subsystem-version=1
 // This is free and unencumbered software released into the public domain.
 #include "src/unabashed.cpp"
 #include "src/win32.cpp"
 
 // GCC emits calls to these even without a CRT. Defining them keeps
 // msvcrt.dll out of the imports.
-#if defined(__x86_64__) || defined(__i386__)
 extern "C" void *memcpy(void *dst, void const *src, uz len)
 {
     void *r = dst;
@@ -61,7 +56,6 @@ extern "C" i32 memcmp(void const *a, void const *b, uz len)
     }
     return 0;
 }
-#endif
 
 static Os *ctrlos;  // the one Os, for the console handler and os_oom
 
@@ -90,23 +84,12 @@ static OsVtable const *osvtable(Os *)
 static b32 ctrlcignored()
 {
     byte *peb = 0;
-    #if defined(__x86_64__)
     __asm volatile ("mov %%gs:0x60, %0" : "=r"(peb));
     byte *params = 0;
     __builtin_memcpy(&params, peb+0x20, sizeof(params));
     u32 flags = 0;
     __builtin_memcpy(&flags, params+0x18, 4);
     return flags & 1;
-    #elif defined(__i386__)
-    __asm volatile ("mov %%fs:0x30, %0" : "=r"(peb));
-    byte *params = 0;
-    __builtin_memcpy(&params, peb+0x10, sizeof(params));
-    u32 flags = 0;
-    __builtin_memcpy(&flags, params+0x14, 4);
-    return flags & 1;
-    #else
-    return 0;
-    #endif
 }
 
 // Runs the shell on its own fiber (see SHELLSTACK). A shell killed by
@@ -126,12 +109,11 @@ static void shellmain(Os *os, void *arg)
     ExitProcess(code);
 }
 
-extern "C" __attribute((force_align_arg_pointer))
-void mainCRTStartup()
+extern "C" void mainCRTStartup()
 {
     constinit static Os os = {};  // in .bss, no guard
     OsInfo info = {};
-    info.reserve = (iz)1 << (sizeof(void *)==8 ? 34 : 28);
+    info.reserve = (iz)1 << 34;
 
     dynamics(&os);
     if (os.lateattach) setupjobs(&os);

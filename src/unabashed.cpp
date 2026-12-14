@@ -932,7 +932,7 @@ static void initvars(Shell *sh, OsInfo *info, Arena scratch)
     // or else the oracle's, msys as Git Bash's, native as a MinGW
     // build's. HOSTTYPE and OSTYPE are the triple's cpu and os, as bash
     // takes them from its configure triple.
-    Str host = sizeof(void *)==4 ? Str("i686") : Str("x86_64");
+    Str host = "x86_64";
     Str mach = info->machtype.len ? info->machtype : Str("x86_64-pc-linux-gnu");
     sh->mach = sclone(sh->store, mach);  // for reinitvars
     Str bash = info->args && info->nargs ? Str("/usr/local/bin/bash") : Str("bash");

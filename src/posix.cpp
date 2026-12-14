@@ -120,37 +120,19 @@ static void flushw(Os *os)
 static Os *sigos;  // for the signal handler, os_oom and exits
 
 // Signal masks, set by a handler (or by another thread, in the library)
-// and taken by the shell. Where a 64-bit atomic would take a lock
-// (32-bit PowerPC), each 32-bit half is atomic on its own, which is all
-// a mask of independent bits needs.
+// and taken by the shell.
+static_assert(__atomic_always_lock_free(8, 0));
 static void bitsor(u64 volatile *p, u64 bits)
 {
-    if constexpr (__atomic_always_lock_free(8, 0)) {
-        __atomic_fetch_or(p, bits, __ATOMIC_RELAXED);
-    } else {
-        u32 volatile *h = (u32 volatile *)p;
-        if ((u32)bits) __atomic_fetch_or(h+0, (u32)bits, __ATOMIC_RELAXED);
-        if (bits>>32) __atomic_fetch_or(h+1, (u32)(bits>>32), __ATOMIC_RELAXED);
-    }
+    __atomic_fetch_or(p, bits, __ATOMIC_RELAXED);
 }
 
 // A plain load first spares the common case a locked exchange, and a
 // bit set meanwhile waits for the next call.
 static u64 bitstake(u64 volatile *p)
 {
-    if constexpr (__atomic_always_lock_free(8, 0)) {
-        if (!__atomic_load_n(p, __ATOMIC_RELAXED)) return 0;
-        return __atomic_exchange_n(p, (u64)0, __ATOMIC_RELAXED);
-    } else {
-        u32 volatile *h = (u32 volatile *)p;
-        u64 r = 0;
-        for (i32 i = 0; i < 2; i++) {
-            if (__atomic_load_n(h+i, __ATOMIC_RELAXED)) {
-                r |= (u64)__atomic_exchange_n(h+i, 0u, __ATOMIC_RELAXED) << (32*i);
-            }
-        }
-        return r;
-    }
+    if (!__atomic_load_n(p, __ATOMIC_RELAXED)) return 0;
+    return __atomic_exchange_n(p, (u64)0, __ATOMIC_RELAXED);
 }
 
 // The library's own (libposix.cpp), named only in "if constexpr
@@ -2436,16 +2418,10 @@ static Str machtype(Arena *a)
     Str cpu = "aarch64";
     #elif __x86_64__
     Str cpu = "x86_64";
-    #elif __i386__
-    Str cpu = "i686";
-    #elif __arm__
-    Str cpu = "arm";
     #elif __powerpc64__ && __LITTLE_ENDIAN__
     Str cpu = "powerpc64le";
     #elif __powerpc64__
     Str cpu = "powerpc64";
-    #elif __powerpc__
-    Str cpu = "powerpc";
     #elif __riscv && __riscv_xlen==64
     Str cpu = "riscv64";
     #else

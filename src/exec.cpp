@@ -307,15 +307,8 @@ static void bprinti(Shell *sh, i64 v)
 // A scratch arena for nesting depth, newly reserved.
 static Pooled *newpooled(Shell *sh, i32 depth)
 {
-    // 32-bit address space holds only a few full-size reservations:
-    // the first level (most comsubs) gets half, deeper ones what a
-    // vproc gets. Past the table (deep recursion through $( ), as far
-    // as the stack allows) each gets less, and where even that does
-    // not fit, as much as does
-    iz cap = sizeof(void *)==4 && depth<=1 ? sh->reserve/2
-           : sizeof(void *)==4             ? sh->sched->reserve
-           : depth<NPOOL                   ? sh->reserve
-           :                                 sh->reserve/16;
+    // Past the pool table (deep recursion through $( )), reserve less.
+    iz cap = depth<NPOOL ? sh->reserve : sh->reserve/16;
     Arena a = {};
     for (iz floor = (iz)1<<18; !a.beg; cap /= 2) {
         a = newarena(sh->os, cap, cap>floor);

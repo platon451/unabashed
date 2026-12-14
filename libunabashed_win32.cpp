@@ -4,7 +4,7 @@
 // Link the object into a C or C++ host with the C compiler. It needs
 // only kernel32 (and advapi32 at run time), plus memcpy, memmove,
 // memset, memcmp and strlen from the host's CRT or its own
-// (tools/ubhostw.c), and libgcc on i686. It exports only ub_*.
+// (tools/ubhostw.c). It exports only ub_*.
 //
 // Every name of the shell's sits in an anonymous namespace inside
 // unabashed, so none merges with a host's, not even the inline members

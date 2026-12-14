@@ -28,7 +28,6 @@ struct Fibers {
 // Defined by the including layer.
 static Fibers *osfibers(Os *);
 
-__attribute((force_align_arg_pointer))
 static void __stdcall fiberentry(void *arg)
 {
     Fiber *f = (Fiber *)arg;

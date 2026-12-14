@@ -172,8 +172,6 @@ struct Sched {
 static Sched *newsched(Os *os, Arena *perm, iz reserve, u64 chaos, Handle err)
 {
     Sched *s = alloc<Sched>(perm);
-    // 32-bit address space holds only a few full-size reservations
-    reserve = sizeof(void *)==4 ? reserve/16 : reserve;
     s->os      = os;
     s->a       = newarena(os, reserve);
     s->reserve = reserve;
