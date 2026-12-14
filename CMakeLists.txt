@@ -27,6 +27,8 @@
 # flags whatever the build type:
 #
 #   cmake -B build -G Ninja && cmake --build build
+#   cmake --build build --target fast       # development shell (fast.exe)
+#   cmake --build build --target fast-check # quick vos tests; sh tools/fast-check for fixtures
 #   cmake --build build --target check      # the tests (vos)
 #   cmake --build build --target check-lib  # the library's objects and hosts
 #   cmake --build build --target dist       # HEAD as unabashed-DATE-HASH.tar.gz
@@ -122,6 +124,13 @@ endfunction()
 
 vos_tests(tests ${DEBUG})
 add_custom_target(check COMMAND tests DEPENDS tests VERBATIM)
+
+# Opt-in edit/test loop. Skip debug info, UBSan and the version stamp
+# so a commit alone doesn't recompile either unity translation unit.
+shell(fast -O0 -g0 -pipe)
+vos_tests(fast-tests -g0 -pipe)
+set_target_properties(fast fast-tests PROPERTIES EXCLUDE_FROM_ALL ON)
+add_custom_target(fast-check COMMAND fast-tests DEPENDS fast-tests VERBATIM)
 
 option(UNABASHED_FUZZ "Build fuzz from main_fuzz.cpp (AFL++ compiler)" OFF)
 if(UNABASHED_FUZZ)

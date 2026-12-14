@@ -1,0 +1,19 @@
+#!/bin/sh
+# From the repository root: sh tools/fast-check [TEST.sh|SESSION.ed ...]
+set -eu
+build=${UNABASHED_BUILD:-build}
+for test in "$@"; do
+    case $test in
+        *.sh|*.ed) ;;
+        *) echo "fast-check: expected a .sh or .ed file: $test" >&2; exit 2 ;;
+    esac
+    if [ ! -f "$test" ]; then
+        echo "fast-check: missing file: $test" >&2
+        exit 2
+    fi
+done
+if [ ! -f "$build/CMakeCache.txt" ]; then
+    cmake -S . -B "$build" -G Ninja
+fi
+cmake --build "$build" --target fast-tests
+exec "$build/fast-tests.exe" "$@"

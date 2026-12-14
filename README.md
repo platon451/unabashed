@@ -23,6 +23,24 @@ For development, CMakeLists.txt builds the shell, its tests and tools
 at once, and gives a host the shell as a library (libunabashed,
 unabashed.h, notes/library.md) through FetchContent or add_subdirectory.
 
+### Quick development builds
+
+From the repository root, configure once with `cmake -B build -G Ninja`.
+Build only the target you need:
+
+    cmake --build build --target fast
+    build/fast.exe -c 'echo $((6*7))'
+
+    cmake --build build --target fast-check
+    sh tools/fast-check t/exec/1206-scalar-append.sh t/edit/001-echo.ed
+
+`fast-check` runs the built-in tests. The script also runs the named
+fixtures, rebuilding `fast-tests.exe` only when needed. It configures
+`build/` on first use; set `UNABASHED_BUILD` for another Ninja directory.
+
+These opt-in targets skip debug symbols and sanitizer checks. Use `check`
+for final verification and the `-O2` build for performance measurements.
+
 
 [busybox-w32]: https://frippery.org/busybox/
 [w64devkit]: https://github.com/skeeto/w64devkit
