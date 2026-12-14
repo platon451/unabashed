@@ -7,18 +7,66 @@
 
 // GCC emits calls to these even without a CRT. Defining them keeps
 // msvcrt.dll out of the imports.
+// Short lengths use overlapping head and tail stores; rep movsb and rep
+// stosb pay a startup cost that dominates below a few dozen bytes. No
+// loops here: GCC could turn them back into calls to these functions.
 extern "C" void *memcpy(void *dst, void const *src, uz len)
 {
-    void *r = dst;
-    __asm volatile ("rep movsb" : "+D"(dst), "+S"(src), "+c"(len) : : "memory");
-    return r;
+    u8 *d = (u8 *)dst;
+    u8 const *s = (u8 const *)src;
+    if (len <= 32) {
+        if (len >= 16) {
+            u64 a[2], b[2];
+            __builtin_memcpy(a, s, 16);
+            __builtin_memcpy(b, s+len-16, 16);
+            __builtin_memcpy(d, a, 16);
+            __builtin_memcpy(d+len-16, b, 16);
+        } else if (len >= 8) {
+            u64 a, b;
+            __builtin_memcpy(&a, s, 8);
+            __builtin_memcpy(&b, s+len-8, 8);
+            __builtin_memcpy(d, &a, 8);
+            __builtin_memcpy(d+len-8, &b, 8);
+        } else if (len >= 4) {
+            u32 a, b;
+            __builtin_memcpy(&a, s, 4);
+            __builtin_memcpy(&b, s+len-4, 4);
+            __builtin_memcpy(d, &a, 4);
+            __builtin_memcpy(d+len-4, &b, 4);
+        } else if (len) {
+            u8 a = s[0], b = s[len>>1], c = s[len-1];
+            d[0] = a;
+            d[len>>1] = b;
+            d[len-1] = c;
+        }
+        return dst;
+    }
+    __asm volatile ("rep movsb" : "+D"(d), "+S"(s), "+c"(len) : : "memory");
+    return dst;
 }
 
 extern "C" void *memset(void *dst, i32 c, uz len)
 {
-    void *r = dst;
-    __asm volatile ("rep stosb" : "+D"(dst), "+c"(len) : "a"(c) : "memory");
-    return r;
+    u8 *d = (u8 *)dst;
+    if (len <= 32) {
+        u64 v = 0x0101010101010101ull * (u8)c;
+        if (len >= 16) {
+            u64 a[2] = {v, v};
+            __builtin_memcpy(d, a, 16);
+            __builtin_memcpy(d+len-16, a, 16);
+        } else if (len >= 8) {
+            __builtin_memcpy(d, &v, 8);
+            __builtin_memcpy(d+len-8, &v, 8);
+        } else if (len >= 4) {
+            __builtin_memcpy(d, &v, 4);
+            __builtin_memcpy(d+len-4, &v, 4);
+        } else if (len) {
+            d[0] = d[len>>1] = d[len-1] = (u8)c;
+        }
+        return dst;
+    }
+    __asm volatile ("rep stosb" : "+D"(d), "+c"(len) : "a"(c) : "memory");
+    return dst;
 }
 
 extern "C" void *memmove(void *dst, void const *src, uz len)
@@ -49,7 +97,18 @@ extern "C" i32 memcmp(void const *a, void const *b, uz len)
 {
     u8 *x = (u8 *)a;
     u8 *y = (u8 *)b;
-    for (uz i = 0; i < len; i++) {
+    uz  i = 0;
+    for (; len-i >= 8; i += 8) {
+        u64 p, q;
+        __builtin_memcpy(&p, x+i, 8);
+        __builtin_memcpy(&q, y+i, 8);
+        if (p != q) {
+            p = __builtin_bswap64(p);
+            q = __builtin_bswap64(q);
+            return p<q ? -1 : 1;
+        }
+    }
+    for (; i < len; i++) {
         if (x[i] != y[i]) {
             return x[i] - y[i];
         }
