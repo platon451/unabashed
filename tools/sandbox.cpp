@@ -167,7 +167,7 @@ struct JobLimits {  // JOBOBJECT_EXTENDED_LIMIT_INFORMATION
     u64 io[6];
     uz  procmem, jobmem, peakprocmem, peakjobmem;
 };
-static_assert(sizeof(JobLimits) == (sizeof(uz)==4 ? 112 : 144), "");
+static_assert(sizeof(JobLimits) == 144, "sandbox requires Windows x64");
 
 struct SidAndAttributes {  // SID_AND_ATTRIBUTES, TOKEN_MANDATORY_LABEL
     void *sid;
@@ -224,7 +224,6 @@ W32(b32,    WriteFile(uz, void const *, u32, u32 *, void *));
 
 // GCC emits calls to these even without a CRT. Defining them keeps
 // msvcrt.dll out of the imports.
-#if defined(__x86_64__) || defined(__i386__)
 extern "C" void *memcpy(void *dst, void const *src, uz len)
 {
     void *r = dst;
@@ -238,7 +237,6 @@ extern "C" void *memset(void *dst, i32 c, uz len)
     __asm volatile ("rep stosb" : "+D"(dst), "+c"(len) : "a"(c) : "memory");
     return r;
 }
-#endif
 
 
 // Messages
@@ -506,7 +504,7 @@ static Config parseargs(Arena *perm, Arena scratch)
             i = val.end;
             i32 n = 0;
             switch (arg.val.data[1]) {
-            case 'm': n = r.mib   = parseint(val.val, sizeof(uz)==4 ? 4095 : 1<<30); break;
+            case 'm': n = r.mib   = parseint(val.val, 1<<30); break;
             case 'p': n = r.procs = parseint(val.val, 1<<20); break;
             case 't': n = r.secs  = parseint(val.val, 1<<22); break;
             }
@@ -731,8 +729,7 @@ static b32 __stdcall ignorectrl(u32)
     return 1;  // the child gets the same event and decides
 }
 
-extern "C" __attribute((force_align_arg_pointer))
-void mainCRTStartup()
+extern "C" void mainCRTStartup()
 {
     iz    cap = 1<<22;
     byte *mem = VirtualAlloc(0, (uz)cap, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE);

@@ -12,8 +12,7 @@
 # the run has UB_TERMINAL, as Prospero's terminal tab:
 #   EDRECORD_SHELL=$PWD/build-lin/ubhost EDRECORD_CHECK=1 tools/edrecord t/edit/*.ed
 # Windows (t/win32/run, WORKDIR outside %TEMP%):
-#   t/win32/run -s $PWD/ubhost.exe -x WORKDIR      (ubhost32.exe beside it)
-#   t/win32/run -s $PWD/ubhost32.exe WORKDIR       (Windows XP)
+#   t/win32/run -s $PWD/ubhost.exe -x WORKDIR
 # This is free and unencumbered software released into the public domain.
 
 # Job control and terminals: a run without a terminal has no process

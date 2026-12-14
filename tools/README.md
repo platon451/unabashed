@@ -377,10 +377,8 @@ code paths (no `CancelSynchronousIo`). A test's comments may hold
 `# conrun: ACTION...` (run it under conrun, its input a hidden
 console; words split as by the shell) and `# shell: ARGS` (run
 `SHELL ARGS` instead of `SHELL test.sh`). `$U` is the shell's own path,
-for tests that run it as a program. The suite runs under w64devkit's
-`sh` on Windows 11 and on the XP laptop (`~/src/scratch`); there the
-sandbox warns that XP has no integrity levels, which the runner
-filters out.
+for tests that run it as a program. Use x64 w64devkit's `sh` and a
+`busybox.exe` with the `sh` applet for cases 014 and 015.
 
 ## argv (Windows)
 
@@ -389,7 +387,6 @@ other tools it keeps the normal CRT startup, so msvcrt.dll splits the
 command line (mingw-w64 `__wgetmainargs`, no wildcard expansion):
 
     g++ -std=c++20 -municode -O2 -s -o argv.exe tools/argv.cpp
-    i686-w64-mingw32-g++ -std=c++20 -municode -O2 -s -o argv32.exe tools/argv.cpp
 
 (or target `argv` in a CMake build).
 
@@ -452,7 +449,7 @@ its TMP, so children from Git's own directory would see the `/tmp` of
 whatever Git Bash the user is running. With the clone, each test's
 first MSYS2 child reads GIT/etc/fstab with the test's TMP. (Git Bash's
 children inherit Git Bash's table either way.) WORKDIR/bin holds
-`sandbox.exe`, `argv.exe` and `argv32.exe`, built from tools/.
+`sandbox.exe` and `argv.exe`, built from tools/.
 
 **Runs.** Each NAME.sh is copied to WORKDIR/NAME/test.sh, a fresh
 directory holding also empty `home` and `tmp`, and run twice, once with
@@ -516,10 +513,7 @@ by the token, scanning left to right without overlaps. Matching is
 byte-exact (no other case folding, no word boundaries); stdout, stderr
 and the merged stream are normalized separately and otherwise kept
 byte for byte, CRs included. Since @ROOT@'s spellings are the longest,
-`WORKDIR/inst/x` becomes `@ROOT@/x`, not `@WORK@/inst/x`. When the
-shell under test is a 32-bit image, every `i686` then becomes `x86_64`
-(MACHTYPE and HOSTTYPE name the build's architecture; Git Bash is
-64-bit).
+`WORKDIR/inst/x` becomes `@ROOT@/x`, not `@WORK@/inst/x`.
 
 **Corpus rules.** Scripts are hand-written and reviewed. They print no
 pids, times, `$RANDOM`, user or machine names, or drive lists. They
@@ -530,7 +524,7 @@ not pass root-relative paths outside the mounts (`/`, `/foo`) to MSYS2
 children: a child of Git Bash inherits its mount table (root inst), a
 child of a native shell has Git's. Deliberate divergences stay out (see
 issues.md, M5a, "Accepted"). `# vos` marks scripts that run only
-builtins, `argv`/`argv32`, `cygpath` (a builtin in msys mode) and
+builtins, `argv`, `cygpath` (a builtin in msys mode) and
 programs fakes.cpp already has (`mkdir`), or merely look programs up,
 so that the vos can run them; M5a step 4 settles the list.
 `t/msys/*-crlf-*.sh` keep their CRLF line endings (.gitattributes).

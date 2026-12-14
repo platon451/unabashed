@@ -67,14 +67,13 @@ W32(b32,  TerminateProcess(uz, u32));
 W32(i32,  WaitForSingleObject(uz, i32));
 W32(b32,  WriteFile(uz, void const *, i32, i32 *, void *));
 
-#if defined(__x86_64__) || defined(__i386__)
+static_assert(sizeof(uz) == 8, "stdrun requires Windows x64");
 extern "C" void *memset(void *dst, i32 c, uz len)
 {
     void *r = dst;
     __asm volatile ("rep stosb" : "+D"(dst), "+c"(len) : "a"(c) : "memory");
     return r;
 }
-#endif
 
 [[noreturn]] static void fail(char const *msg)
 {
@@ -105,8 +104,7 @@ static b32 equal(c16 *s, iz len, char const *z)
     return i==len && !z[i];
 }
 
-extern "C" __attribute((force_align_arg_pointer))
-void mainCRTStartup()
+extern "C" void mainCRTStartup()
 {
     c16 *cmd = GetCommandLineW();
     iz   i   = 0;
