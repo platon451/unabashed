@@ -198,7 +198,7 @@ extern "C" void mainCRTStartup()
     }
 
     for (i32 cap = 260; cap <= 1<<15; cap *= 2) {
-        c16 *buf = alloc<c16>(&a, cap);
+        c16 *buf = allocraw<c16>(&a, cap);
         i32  len = GetModuleFileNameW(0, buf, cap);
         if (len>0 && len<cap) {
             Str s = fromwide(&a, buf, len);
@@ -230,7 +230,7 @@ extern "C" void mainCRTStartup()
     xpio(&os, env.data, env.len);
 
     i32  cap = GetCurrentDirectoryW(0, 0);
-    c16 *cwd = alloc<c16>(&a, cap+1);
+    c16 *cwd = allocraw<c16>(&a, cap+1);
     i32  len = cap>0 ? GetCurrentDirectoryW(cap, cwd) : 0;
     if (len>0 && len<cap) {
         Str s = fromwide(&a, cwd, len);

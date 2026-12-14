@@ -865,7 +865,7 @@ static Str16 widepath(Arena *a, Str path)
         return rel;  // GetFullPathNameW would strip a trailing dot
     }
     for (i32 cap = 300;;) {
-        c16 *buf = alloc<c16>(a, cap+6);
+        c16 *buf = allocraw<c16>(a, cap+6);
         i32  len = GetFullPathNameW(rel.data, cap, buf+6, 0);
         if (!len || len>0x8000) {
             return rel;

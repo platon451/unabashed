@@ -211,16 +211,17 @@ static T *alloccopy(Arena *a, T *p)
 // Like alloc<T>, but default-initialized rather than zeroed: for a large
 // T that its user fills in, on a hot path.
 template<typename T>
-static T *allocraw(Arena *a)
+static T *allocraw(Arena *a, iz count = 1)
 {
     iz size = sizeof(T);
     iz pad  = -(uz)a->beg & (alignof(T) - 1);
-    if (1 >= (a->end - a->beg - pad)/size) {
-        arenagrow(a, size, pad, 1);
+    if (count >= (a->end - a->beg - pad)/size) {
+        arenagrow(a, size, pad, count);
     }
     T *r = (T *)(a->beg + pad);
-    a->beg += pad + size;
-    return new (r) T;
+    a->beg += pad + count*size;
+    for (iz i = 0; i < count; i++) new (r+i) T;
+    return r;
 }
 
 // Like alloc<u8>, but does not zero the memory.
@@ -534,7 +535,7 @@ static Slice<T> push(Arena *a, Slice<T> s, T v)
 {
     if (s.len == s.cap) {
         if (!s.data || (byte *)(s.data+s.cap) != a->beg) {
-            T *data = alloc<T>(a, s.cap);
+            T *data = allocraw<T>(a, s.cap);
             for (iz i = 0; i < s.len; i++) {
                 data[i] = s.data[i];
             }
