@@ -1926,8 +1926,9 @@ static Stat vstat(Vos *v, VNode *n)
     return r;
 }
 
-static Stat vos_stat(Os *os, Arena scratch, Str path, b32 follow)
+static Stat vos_stat(Os *os, Arena scratch, Str path, i32 flags)
 {
+    b32 follow = flags & 1;  // full metadata is already in memory
     Vos *v = osvos(os);
     if (v->win) {
         VPath p = vpath(v, &scratch, path);

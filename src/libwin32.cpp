@@ -535,7 +535,7 @@ static Stat libstat(Os *os, Arena scratch, Str path, b32 follow)
     follow &= ~ST_OWN;
     follow &= ~W_MASK;
     if (!own) {
-        i32 err = askwin(os, scratch, UB_STAT, follow ? 0 : UB_NOFOLLOW, path, why);
+        i32 err = askwin(os, scratch, UB_STAT, (follow&1) ? 0 : UB_NOFOLLOW, path, why);
         if (err) {
             Stat s = {};
             s.err = err;

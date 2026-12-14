@@ -114,7 +114,10 @@ enum : i32 {  // os_open flags
     W_BUILTIN  = LIBMODE ?  12<<W_SHIFT : 0,
     W_CONFIG   = LIBMODE ?  13<<W_SHIFT : 0,
 };
-enum : i32 { ST_OWN = OF_OWN };  // the same, for os_stat
+enum : i32 {  // os_stat: bit 0 follows links
+    ST_NOEXEC = 1<<1,  // attributes suffice: no execute bits, dev, ino or nlink
+    ST_OWN = OF_OWN,
+};
 
 enum : i32 {  // file types
     FT_NONE, FT_FILE, FT_DIR, FT_LINK, FT_FIFO, FT_CHAR, FT_BLOCK,
@@ -433,7 +436,7 @@ static iz      os_pipecap(Os *);
 static iz      os_peek(Os *, Handle, u8 *, iz);
 // Reposition; whence is 0 (set), 1 (current) or 2 (end). -1 on error.
 static i64     os_seek(Os *, Handle, i64, i32 whence);
-static Stat    os_stat(Os *, Arena scratch, Str path, b32 follow);
+static Stat    os_stat(Os *, Arena scratch, Str path, i32 flags);
 // A symbolic link's target, as written in the link: null data when path
 // is no link, or where links cannot be read.
 static Str     os_readlink(Os *, Arena *, Str path);
@@ -698,7 +701,8 @@ static void    lib_traceend(Os *, Arena, void *key, i32 status, b32 retracted);
 // 9: os_ready
 // 10: os_monotime
 // 11: os_access
-enum : i32 { OSVTABLE_VERSION = 11 };
+// 12: os_stat accepts ST_NOEXEC independently of the follow bit
+enum : i32 { OSVTABLE_VERSION = 12 };
 
 struct OsVtable {
     i32 version;  // the OSVTABLE_VERSION it implements

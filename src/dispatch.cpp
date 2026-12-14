@@ -96,9 +96,9 @@ static i64 os_seek(Os *os, Handle h, i64 off, i32 whence)
     return osvtable(os)->seek(os, h, off, whence);
 }
 
-static Stat os_stat(Os *os, Arena scratch, Str path, b32 follow)
+static Stat os_stat(Os *os, Arena scratch, Str path, i32 flags)
 {
-    return osvtable(os)->stat(os, scratch, path, follow);
+    return osvtable(os)->stat(os, scratch, path, flags);
 }
 
 static Str os_readlink(Os *os, Arena *a, Str path)

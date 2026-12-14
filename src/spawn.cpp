@@ -115,7 +115,7 @@ static Str missingdll(Shell *sh, Arena *a, Str native, Slice<Str> env)
         for (iz d = 0; !found && d < dirs.len; d++) {
             Arena t = *a;
             Str path = concat(&t, dirs[d], dll);
-            Stat  s = os_stat(sh->os, t, path, 1|ST_OWN);
+            Stat  s = os_stat(sh->os, t, path, 1|ST_OWN|ST_NOEXEC);
             found = !s.err && s.type==FT_FILE;
         }
         if (!found) return dll;
@@ -631,7 +631,7 @@ static Target selftarget(Shell *sh, Arena *a, Str image, i32 width,
 {
     Target t = {};
     Str path2 = concat(a, installroot(image), "/etc/fstab");
-    Stat   f = os_stat(sh->os, *a, path2, 1|ST_OWN);
+    Stat   f = os_stat(sh->os, *a, path2, 1|ST_OWN|ST_NOEXEC);
     b32    msys = personaof(argv[0], !f.err) == PM_MSYS;
     t.path    = image;
     t.cmdline = cmdline(a, argv, msys ? SPLIT_CYGWIN : SPLIT_MSVCRT);
@@ -647,7 +647,7 @@ static Str stubbusybox(Shell *sh, Arena *a, Str native, Stat st, Sniff s)
 {
     if (!s.stub) return {};
     Str  bb = concat(a, takehead(native, native.len-lastpart(native).len), "busybox.exe");
-    Stat b  = os_stat(sh->os, *a, bb, 1|ST_OWN);
+    Stat b  = os_stat(sh->os, *a, bb, 1|ST_OWN|ST_NOEXEC);
     return !b.err && b.type==FT_FILE ? bb : Str{};
 }
 

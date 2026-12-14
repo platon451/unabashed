@@ -444,6 +444,7 @@ static i32 librename(Os *os, Arena scratch, Str from, Str to)
 
 static Stat libstat(Os *os, Arena scratch, Str path, b32 follow)
 {
+    follow &= ~ST_NOEXEC;
     b32 own = follow & ST_OWN;
     i32 why = markof(follow);
     follow &= ~ST_OWN;

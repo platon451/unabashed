@@ -794,7 +794,7 @@ static Stat plt_stat(Os *os, Arena scratch, Str path, b32 follow)
     flushw(os);
     struct stat s;
     char *p = cpath(&scratch, path);
-    if (follow ? stat(p, &s) : lstat(p, &s)) {
+    if ((follow&1) ? stat(p, &s) : lstat(p, &s)) {
         Stat r = {};
         r.err = coreerr(errno);
         return r;

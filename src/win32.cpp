@@ -3495,9 +3495,10 @@ static Str plt_readlink(Os *os, Arena *, Str)
     return {};
 }
 
-static Stat plt_stat(Os *os, Arena scratch, Str path, b32 follow)
+static Stat plt_stat(Os *os, Arena scratch, Str path, i32 options)
 {
     flushw(os);
+    b32 follow = options & 1;
     Stat r = {};
 
     // A trailing slash demands a directory.
@@ -3509,6 +3510,27 @@ static Stat plt_stat(Os *os, Arena scratch, Str path, b32 follow)
     }
 
     Str16 w     = widepath(&scratch, path);
+    // GetFileAttributesExW describes a reparse point itself, not its
+    // target. Leave links, devices and unusual errors to the handle path.
+    if ((options & ST_NOEXEC) && hasdrive(path)) {
+        FileAttributes fa;
+        if (GetFileAttributesExW(w.data, GetFileExInfoStandard, &fa)) {
+            if (!(fa.attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                i64 size = (i64)((u64)fa.sizehi<<32 | fa.sizelo);
+                if (dironly && !(fa.attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                    r.err = E_NOTDIR;
+                    return r;
+                }
+                return fromattrs(fa.attr, fa.mtime, fa.atime, size);
+            }
+        } else {
+            i32 code = GetLastError();
+            if (notfound(code)) {
+                r.err = errnum(code);
+                return r;
+            }
+        }
+    }
     b32   exe   = hassuffix(path, ".exe");
     i32   flags = FILE_FLAG_BACKUP_SEMANTICS;
     flags |= follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT;

@@ -2171,7 +2171,7 @@ static Stat pathstat(Shell *sh, Arena a, Str path, b32 follow)
                 native = exe;
             }
         }
-        if (!s.err) s.mode = winmode(sh, a, native, s);
+        if (!s.err && !(follow & ST_NOEXEC)) s.mode = winmode(sh, a, native, s);
         return s;
     }
     case PK_NULL:
@@ -4724,7 +4724,7 @@ static b32 envaccess(void *ctx, Str path, i32 mode)
         if (r >= 0) return r;
         asked = ST_OWN;  // the library asked its hook already
     }
-    Stat s = envstat(ctx, path, 1|asked);
+    Stat s = envstat(ctx, path, 1|asked|((mode&1) ? 0 : ST_NOEXEC));
     if (s.err) return 0;
     if (!mode) return 1;
     i32 bits = s.uid==sh->euid ? s.mode>>6 : s.gid==sh->egid ? s.mode>>3 : s.mode;
