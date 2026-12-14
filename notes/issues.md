@@ -49,8 +49,7 @@ Found while writing unabashed.1 (2026-11-08), not yet fixed:
   also rewrites CDPATH and MANPATH.
 - A native child of an msys shell whose PATH is missing or empty gets
   `PATH=<root>\usr` (MSYS2's rule), a directory w64devkit lacks.
-- The x86_64 build sets no PE subsystem version (the i686 build sets
-  5.01), so it is untested on XP x64.
+- The x86_64 build sets no PE subsystem version and is untested on XP x64.
 - The shell's own console output shows bytes that are not UTF-8 as the
   Latin-1 character of the same value; the editor shows U+FFFD.
 - A `#!/bin/sh` or `#!/bin/bash` script runs in a copy of the shell
@@ -490,15 +489,10 @@ Moved from M5a: limits of the test tiers, not of the shell.
   `g | "$U" -c "cat >/dev/null"`, the child shell missed the Ctrl-C),
   down from 3 in 40 before programs started after an unseen Ctrl-C were
   ended (os_spawn's unseen rule) and before notemissedspawn compared
-  creation times; the cause of the rest is not known. A 32-bit shell
-  reading a 64-bit child's PEB (console image, Ctrl-C ignored,
-  initializing, same image) gets "unknown". On Windows 11 the i686
-  build in XP I/O mode (-x) fails 008 ("after 0") about 3 runs in 10,
-  as much with builds from before M5b step 6.
+  creation times; the cause of the rest is not known.
   Accepted in M7 (step 8): a console delivers Ctrl-C only to the
   processes attached at that moment, and each case above is
-  narrowed as far as the console lets a shell see; the 008 failure
-  (also 1 run in 12 on Windows 11, i686 in XP I/O mode) is the
+  narrowed as far as the console lets a shell see; the 008 failure is the
   wrapper case: w64devkit's cat.exe stub starting busybox late.
   Native mode, which skips the stubs, does not have it.
 - **Accepted: Win32: a foreign program's Ctrl-C handler that starts a program is
@@ -618,9 +612,6 @@ Moved from M5a: limits of the test tiers, not of the shell.
   MSYS2_ENV_CONV_EXCL and MSYS_NO_PATHCONV do not stop it). Only a
   Cygwin parent (a trampoline such as Git's env.exe) could pass one
   through. Removed from t/msys/037.
-- **Accepted: a 32-bit build's identity is i686** (MACHTYPE,
-  HOSTTYPE, BASH_VERSINFO[5]) where 64-bit Git Bash says x86_64;
-  t/msys/run normalizes it for a 32-bit shell (tools/README.md).
 - **Accepted: busybox-w32's read after a backslash CR LF continuation**
   (1.39.0, M5a step 10): it ends the continued line at the next CR and
   leaves that line's LF unread, so the next `read` gets an empty line.
@@ -705,7 +696,7 @@ Moved from M5a: limits of the test tiers, not of the shell.
   program's output is set as it closes it, not per write. A clipboard
   another program holds is Permission denied after a few hundred ms of
   retries (0.3 s on Windows 11, 0.17 s on XP), where Git Bash silently reads nothing or drops the write.
-  Text is capped at 64 MiB (2 MiB in the 32-bit build), past which
+  Text is capped at 64 MiB, past which
   writes fail with ENOMEM. (notes/research/msys2.md)
 - **Accepted: identity is not re-rendered by msyspath** (M7 step 9, from
   M5a): toggling it re-renders PATH and PWD only; BASH, OSTYPE, MACHTYPE

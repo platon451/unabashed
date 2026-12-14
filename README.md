@@ -1,9 +1,8 @@
 # unabashed: bash features at dash speeds
 
-A from-scratch, faithful clone of GNU Bash 5.3 with first-class native
-Windows support (CRT-free, supports Windows XP), while maintaining full
-support for POSIX systems. Substantially faster than Bash, especially on
-Windows, with performance matching or exceeding dash. The architecture
+A from-scratch, faithful clone of GNU Bash 5.3 for **Windows x64 only**.
+The executable is CRT-free. Substantially faster than Bash, with
+performance matching or exceeding dash. The architecture
 uses platform layers, and tests run against a virtual operating system.
 
 The shell has two modes depending on its invocation name:

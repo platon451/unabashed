@@ -16,19 +16,15 @@ leftovers.
 
 ## Building
 
-The platform's root, `libunabashed_linux.cpp`, `libunabashed_darwin.cpp`
-or `libunabashed_win32.cpp`, is one translation unit, compiled as an
+The Windows x64 root, `libunabashed_win32.cpp`, is one translation unit, compiled as an
 object and linked into a C or C++ host with the C compiler:
 
     c++ -std=c++20 -O2 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
-        -c libunabashed_linux.cpp
+        -c libunabashed_win32.cpp
 
-- POSIX: it needs only libc.
 - Windows: it needs kernel32, plus advapi32 at run time (for entropy,
   loaded once per handle). It needs memcpy, memmove, memset, memcmp and
-  strlen from the host's CRT or the host's own (tools/ubhostw.c), and
-  libgcc on i686. Its imports stay within what XP SP3's kernel32
-  exports; anything newer is looked up at run time.
+  strlen from the host's CRT or the host's own (tools/ubhostw.c).
 - Exports: only `ub_*`. Every name of the shell's is in
   `namespace unabashed { namespace { ... } }`, so none merges with a
   host's, not even the inline members of its types. The asm labels are
@@ -47,11 +43,9 @@ build type.
 A host built with ASan adds it to the library's target as well:
 `target_compile_options(libunabashed PRIVATE -fsanitize=address)`.
 
-At the top level, CMake also builds the hosts below: `ubhost` and
-`ubcollide` (POSIX), `ubhost.exe`, and in an i686 build
-(cmake/mingw32.cmake) `ubhost32.exe` and `ubtiny.exe`. Target
-`check-lib` checks the objects at -O2 and -O0 and, on POSIX, runs
-`ubcollide` and `ubhost`.
+At the top level, `check-lib` builds the x64 hosts `ubhost.exe` and
+`ubtiny.exe` and checks the library objects at -O2 and -O0. Run the
+hosts separately.
 
 `tools/check-lib` checks the objects:
 - `nm` shows only `ub_*` and imports, at -O2 and -O0;
@@ -166,7 +160,7 @@ the records list, without calling the core.
   - `ub_cancel` ends the run at its next check point and returns
     `-UB_ECANCELED`.
 - **Limits are finite by default.**
-  - `memlimit`: min(1 GiB, RAM/4), or 256 MiB on 32-bit.
+  - `memlimit`: min(1 GiB, RAM/4).
   - `fds`: min(256, RLIMIT_NOFILE/4), or 256 on Windows.
 
   A run past a limit fails with `-UB_ENOMEM` (or E_MFILE inside the
@@ -924,9 +918,6 @@ ignored on entry. The suites run through it:
 
       t/win32/run -s $PWD/ubhost.exe -x WORKDIR
 
-  `ubhost32.exe` goes beside it; on XP use
-  `t/win32/run -s $PWD/ubhost32.exe WORKDIR`.
-
 - The editor sessions, in terminal mode on ptyrun's pty, with a Linux
   ubhost built for the oracle image (tools/README.md, Editor sessions):
 
@@ -962,7 +953,7 @@ The cases cover:
   check UB_LOUD's reports, with and without a reason or the flag;
 - leftovers and shutdown;
 - children's signal state;
-- concurrency (8 threads, 4 on 32-bit Windows);
+- concurrency (8 threads);
 - soft and hard stops with timing;
 - out of memory, including a sweep that aborts everywhere, run again
   with every hook set;
@@ -1094,7 +1085,7 @@ Planted bugs it catches:
 - the spawn lock released before the inheritable duplicates close;
 - no UnregisterWaitEx at teardown (the check crashes).
 
-**`ubtiny.exe`** is a CRT-free i686 host with no `root`, no `self` and
+**`ubtiny.exe`** is a CRT-free x64 host with no `root`, no `self` and
 no marker. It checks:
 - `echo`;
 - `#!/bin/sh` scripts, including a `-e` on the `#!` line;
@@ -1105,9 +1096,8 @@ no marker. It checks:
 **Machines.** `--check` passes on:
 - the Mac;
 - Linux (the ubuntu VM);
-- the Windows 11 ARM64 VM (x64 and WOW64);
-- biron (x64; i686 with `--quick`);
-- XP (i686).
+- the Windows 11 ARM64 VM (x64);
+- biron (x64).
 
 **AddressSanitizer** (POSIX). Build the library and host with
 `-fsanitize=address`, then run `ubhost --check`. Fibers are annotated

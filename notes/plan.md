@@ -28,7 +28,7 @@ It must beat bash on speed by design (no fork, arena reset per command) and incl
 **Environment facts:**
 - WSL Debian 13 has bash 5.2.37, gcc, AFL++ and docker. bash 5.3 must be built from the tarball to serve as the oracle.
 - Git Bash on this host is 5.3.15 (cygwin) and is the oracle for MSYS behaviour only.
-- w64devkit has x86_64 and i686 g++. The XP laptop is reachable over ssh.
+- Use x86_64 w64devkit for the Windows build.
 - The repo is empty apart from `bash-5.3.tar.gz`.
 
 Research and design reports (about 440 KB, our own summaries with bash source line references) are in `C:\Users\wellons\AppData\Local\Temp\claude\C--Users-wellons-src-unabashed\49667c1f-f31a-4608-a8d2-7135244c0f96\scratchpad\research\*.md` and `...\scratchpad\design\*.md`. **The first step copies them into `notes/` in the repo**, because the scratchpad is per-session. Later work reads them from there:
@@ -62,7 +62,7 @@ Research and design reports (about 440 KB, our own summaries with bash source li
   - One command each, for example `g++ -std=c++20 -nostartfiles -o bash.exe main_win32.cpp` and `g++ -std=c++20 -o bash main_linux.cpp`.
   - Debug: `-g3 -fsanitize=undefined -fsanitize-trap`.
   - A CMakeLists.txt is for convenience only (it replaced a Makefile).
-  - The i686 build must import no CRT or toolchain DLLs and must have PE subsystem version 5.01 or lower.
+  - The x64 executable must import no CRT or toolchain DLLs.
 
 ### 2. Execution model (no fork for shell code)
 - **Kinds of vproc.** A vproc is a virtual process: it owns a `Shell` state, a `Fdtab`, arenas and an escape point. Shell code runs in one of four ways:
@@ -144,8 +144,7 @@ Research and design reports (about 440 KB, our own summaries with bash source li
   - Readers that keep zero-copy views while running code (word expansion, arithmetic) **hold** the store. A buffer freed while any holder is on the stack goes, intact, on a **deferred** list, released when the last holder lets go. This keeps `${x:(x=5)}` and a value that assigns itself valid; with no holder a free takes effect at once, so loops stay flat at any depth. A synchronous subshell starts unheld with its own list; a site that carries on after an escape puts back the count its escape point saved (`Escape.hold`, via `escresume`); the outermost catch sites (the shell's top, a background child's, a vproc's) set it back to zero before an EXIT trap runs; until then the count is only too high, which defers frees. Code run inside a holder in the current shell (a `${ ...; }` funsub) defers until it ends.
   - Shared AST nodes never point into transient memory. Node caches (compiled pattern, arithmetic text cache, re-parsed comsub) use fixed slots or per-vproc side tables reset together with scratch.
 - **Reservations** (reserve, then commit lazily):
-  - 64-bit: store 16 GiB, scratch 4 GiB.
-  - 32-bit XP (large-address-aware): store 256 MiB, scratch 128 MiB, about 16 MiB per pooled vproc.
+  - Windows x64: 16 GiB per full-size arena.
   - Test and fuzz builds use small arenas so the OOM paths are reachable.
   - On OOM the vproc prints bash's xmalloc message and exits 2.
 - **Deep recursion:** a stack-left check emulates bash's outcome: "Segmentation fault", status 139.
@@ -325,7 +324,6 @@ to it is fixed, or moved to a later milestone with a reason.
 - `bench/run`: comparison tables on Linux and Windows.
 - Release checks:
   - `objdump -p` / `peports` show no CRT or toolchain DLL imports;
-  - the i686 build runs on the XP laptop;
-  - interactive use is driven through `winctl` on Win11 conhost, Windows Terminal and XP;
+  - interactive use is driven through `winctl` on Win11 conhost and Windows Terminal;
   - a w64devkit build with `sh.exe` replaced runs real `make` and configure projects;
   - Claude Code's Bash tool works with `CLAUDE_CODE_GIT_BASH_PATH` pointing at `bash.exe`.

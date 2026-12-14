@@ -219,9 +219,8 @@ is
 .BR win32 ,
 .B MACHTYPE
 is
-.B x86_64\-w64\-mingw32
-.RB ( i686\-w64\-mingw32
-in the 32-bit build), and
+.BR x86_64\-w64\-mingw32 ,
+and
 .B BASH
 is the executable's full Windows path with forward slashes, such as
 .IR C:/w64devkit/bin/sh.exe .
@@ -231,8 +230,7 @@ is
 .BR cygwin ,
 .B MACHTYPE
 is
-.B x86_64\-pc\-cygwin
-.RB ( i686\-pc\-cygwin ),
+.BR x86_64\-pc\-cygwin ,
 and
 .B BASH
 is the executable's POSIX path without a trailing
@@ -242,9 +240,7 @@ such as
 In both modes
 .B HOSTTYPE
 is
-.B x86_64
-or
-.BR i686 ,
+.BR x86_64 ,
 .B BASH_VERSION
 is
 .BR 5.3.0(1)\-release ,
@@ -805,10 +801,6 @@ In native mode they are
 .B win32
 and
 .BR x86_64\-w64\-mingw32 .
-A 32-bit build has
-.B i686
-in place of
-.BR x86_64 .
 On other systems they name the build's target as bash's configure
 would, such as
 .B linux\-gnu
@@ -3401,7 +3393,7 @@ is true on a descriptor open on one (see Devices above).
 holds only the clipboard's Unicode text, where Git Bash also keeps
 Cygwin's own copy of the bytes, so text written there ends at a NUL
 byte and invalid UTF-8 does not survive the round trip.
-It holds at most 64 MiB, or 2 MiB in the 32-bit build, past which writes
+It holds at most 64 MiB, past which writes
 fail with
 .BR "Cannot allocate memory" .
 Everything written through one open adds to the same text, a child's
@@ -3531,13 +3523,7 @@ redirections take.
 .IP \(bu 2
 .B BASH_VERSION
 is
-.B 5.3.0(1)\-release
-in every build, and a 32-bit build reports
-.B i686
-in
-.B MACHTYPE
-and
-.BR HOSTTYPE .
+.BR 5.3.0(1)\-release .
 .IP \(bu 2
 The text of
 .B help
@@ -3937,9 +3923,7 @@ in msys mode and
 in native mode, where
 .I arch
 is
-.B x86_64
-or
-.BR i686 .
+.BR x86_64 .
 .TP
 .B MSYS2_ARG_CONV_EXCL
 In msys mode, argument prefixes, separated by
@@ -4263,11 +4247,9 @@ $ sh \-\-noprofile \-l
 .EE
 .RE
 .SH NOTES
-The Windows builds import only
+The Windows x64 executable imports only
 .IR kernel32.dll ,
-and look up anything newer than Windows XP at run time, with a fallback.
-The i686 build runs on Windows XP and is large-address-aware, so it can
-use 4 GiB on 64-bit Windows.
+and looks up anything newer than Windows XP at run time, with a fallback.
 The x86_64 build is untested on Windows XP x64.
 .PP
 On Windows the shell runs on a 16 MiB stack of its own, whatever the
@@ -4279,10 +4261,7 @@ the shell get 8 MiB, so recursion there fails sooner.
 Recursion that exhausts a stack kills the shell or subshell by SIGSEGV.
 .PP
 Memory is reserved as address space and committed as it is used: 16 GiB
-for each arena on 64-bit builds and 256 MiB on 32-bit builds.
-On 32-bit builds the first level of command substitution reserves 128
-MiB, and a subshell inside the shell or a deeper command substitution 16
-MiB.
+for each full-size arena.
 Running out prints
 .B bash: out of memory
 and ends the whole process with status 2, as does nesting command
