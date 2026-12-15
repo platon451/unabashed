@@ -799,18 +799,20 @@ static void pathsetup(Shell *sh, OsInfo *info, Arena *perm, Arena scratch)
 // Import one Windows environment variable in msys mode, as the MSYS2
 // runtime does before bash starts (environ.cc): its names in uppercase
 // (renv_arr), the path variables in POSIX form. False to drop it.
-static b32 importmsys(Shell *sh, Arena *a, Str *name, Str *value)
+static b32 importmsys(PathCtx *c, Arena *a, Str *name, Str *value)
 {
     static Str upper[] = {
         "COMMONPROGRAMFILES", "COMSPEC", "PATH", "PROGRAMFILES",
         "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP", "WINDIR", "MSYSTEM",
     };
     for (iz i = 0; i < countof(upper); i++) {
-        if (equalfold(*name, upper[i])) *name = upper[i];
+        if (equalfold(*name, upper[i])) {
+            *name = upper[i];
+            break;
+        }
     }
     if (*name=="TERM" && *value=="msys") return 0;
-    PathCtx c = pathctx(sh, a, {});
-    *value = envtoposix(&c, a, *name, *value);
+    *value = envtoposix(c, a, *name, *value);
     return 1;
 }
 
@@ -913,6 +915,7 @@ static void initvars(Shell *sh, OsInfo *info, Arena scratch)
     // The environment: exported variables
     b32 msys = sh->pathmode == PM_MSYS;
     b32 done = sh->pathmode==PM_NATIVE && importnative(sh, info, scratch);
+    PathCtx paths = msys ? pathctx(sh, &scratch, {}) : PathCtx{};
     for (iz i = 0; !done && i < info->nenv; i++) {
         Cut c = cut(info->env[i], '=');
         if (c.ok && startswith(c.head, "BASH_FUNC_") && endswith(c.head, "%%")) {
@@ -925,7 +928,7 @@ static void initvars(Shell *sh, OsInfo *info, Arena scratch)
             continue;
         }
         if (!c.ok) continue;
-        if (msys && !importmsys(sh, &scratch, &c.head, &c.tail)) continue;
+        if (msys && !importmsys(&paths, &scratch, &c.head, &c.tail)) continue;
         setvar(sh, scratch, c.head, c.tail, SV_FORCE|SV_EXPORT|importhook(c.head));
     }
     Arena *a = &scratch;
