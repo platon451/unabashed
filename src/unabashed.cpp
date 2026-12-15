@@ -1032,10 +1032,11 @@ static void initvars(Shell *sh, OsInfo *info, Arena scratch)
                 pwd = toposix(&c, a, cwd);
             }
         }
-        if (g.set && isabsolute(sh, g.value) && sh->pathmode!=PM_NATIVE) {
+        if (g.set && g.value!=pwd && isabsolute(sh, g.value) && sh->pathmode!=PM_NATIVE) {
             Str  abs = absolute(sh, a, g.value);  // as for the numbers
             Stat x   = os_stat(sh->os, scratch, abs, 1|ST_OWN);
-            Stat y = os_stat(sh->os, scratch, cwd, 1|ST_OWN);
+            // Different spellings often resolve to the very same path.
+            Stat y = abs==cwd ? x : os_stat(sh->os, scratch, cwd, 1|ST_OWN);
             if (!x.err && !y.err && x.ino==y.ino && x.dev==y.dev) {
                 pwd = clone(a, g.value);  // setvar frees PWD's old buffer
             }
