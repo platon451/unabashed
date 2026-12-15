@@ -320,7 +320,14 @@ static b32 endswith(Str s, Str suffix)
 static i32 compare(Str a, Str b)  // like memcmp, byte-wise
 {
     iz len = a.len<b.len ? a.len : b.len;
-    for (iz i = 0; i < len; i++) {
+    iz i = 0;
+    for (; len-i>=8; i+=8) {
+        u64 x, y;
+        __builtin_memcpy(&x, a.data+i, 8);
+        __builtin_memcpy(&y, b.data+i, 8);
+        if (x!=y) break;
+    }
+    for (; i < len; i++) {
         i32 d = a[i] - b[i];
         if (d) return d;
     }
@@ -349,6 +356,10 @@ static iz find(Str s, Str needle)  // the first occurrence, -1 if none
     if (!needle.len) {
         return 0;
     }
+    if (needle.len==1) {
+        for (iz i = 0; i<s.len; i++) if (s[i]==needle[0]) return i;
+        return -1;
+    }
     for (iz i = 0; i <= s.len-needle.len; i++) {
         if (s[i]==needle[0] && takehead(cuthead(s, i), needle.len)==needle) {
             return i;
@@ -361,6 +372,10 @@ static iz rfind(Str s, Str needle)  // the last occurrence, -1 if none
 {
     if (!needle.len) {
         return s.len;
+    }
+    if (needle.len==1) {
+        for (iz i = s.len; i>0; i--) if (s[i-1]==needle[0]) return i-1;
+        return -1;
     }
     for (iz i = s.len-needle.len; i >= 0; i--) {
         if (s[i]==needle[0] && takehead(cuthead(s, i), needle.len)==needle) {
