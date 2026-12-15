@@ -111,6 +111,17 @@ static b32 parsecani64(Str s, i64 *out)
     return 1;
 }
 
+static b32 hasvarhook(Str name)
+{
+    switch (name.len ? name[0] : 0) {
+    case '_': case 'B': case 'G': case 'H': case 'I':
+    case 'L': case 'O': case 'P': case 'h':
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 struct Var {
     Var   *child[4];
     Str    name;
@@ -170,14 +181,19 @@ static b32 exportablefunc(Str name)
 // not found. Reported by the builtin CMD, if any.
 static b32 restrictedhash(Shell *sh, Arena scratch, Str cmd, Str path);
 
-static Var *findvar(Shell *sh, Str name)
+static Var *findvarhash(Shell *sh, Str name, u64 h)
 {
     Var *v = sh->vars;
-    for (u64 h = hash(name); v; h <<= 2) {
+    for (; v; h <<= 2) {
         if (v->name == name) return v;
         v = v->child[h>>62];
     }
     return 0;
+}
+
+static Var *findvar(Shell *sh, Str name)
+{
+    return findvarhash(sh, name, hash(name));
 }
 
 static Var *upsertvar(Shell *sh, Str name)

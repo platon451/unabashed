@@ -561,8 +561,612 @@ static void arithoverflow(void *ctx)
     checkstack(((ShellArith *)ctx)->sh);
 }
 
+// Pure-arithmetic bytecode compiler and evaluator for simple expressions
+// without subscripts, cached on Sched outside the journaled store. Any
+// edge case (errors, subscripts, dynamic/nameref/array/readonly/hooked
+// variables, non-decimal values, division by zero) declines to arith().
+enum : u8 {
+    AO_PUSH = 1,
+    AO_LOAD,
+    AO_STORE,
+    AO_PREINC,
+    AO_PREDEC,
+    AO_POSTINC,
+    AO_POSTDEC,
+    AO_OPASSIGN,
+    AO_ADD, AO_SUB, AO_MUL, AO_DIV, AO_MOD,
+    AO_LSH, AO_RSH,
+    AO_LT, AO_LE, AO_GT, AO_GE, AO_EQ, AO_NE,
+    AO_BAND, AO_BXOR, AO_BOR,
+    AO_NEG, AO_NOT, AO_BNOT,
+    AO_POP,
+    AO_JZ,
+    AO_JNZ,
+    AO_JZPOP,
+    AO_JMP,
+    AO_BOOL,
+};
+
+struct ArithComp {
+    ArithCache *out;
+    u8         *p;
+    u8         *end;
+    i32         nwrites;
+    i32         depth;
+    b32         ok;
+};
+
+static void acskip(ArithComp *c)
+{
+    while (c->p < c->end && (*c->p==' ' || *c->p=='\t' || *c->p=='\n')) c->p++;
+}
+
+static i32 acemit(ArithComp *c, u8 op, u8 slot = 0, i32 target = 0, i64 imm = 0)
+{
+    if (!c->ok || c->out->ninst >= ARITH_MAX_INST) {
+        c->ok = 0;
+        return 0;
+    }
+    i32 idx = c->out->ninst++;
+    c->out->inst[idx] = {op, slot, target, imm};
+    return idx;
+}
+
+static u8 acvar(ArithComp *c, Str name)
+{
+    for (u8 i = 0; i < c->out->nvars; i++) {
+        if (c->out->vars[i].name == name) return i;
+    }
+    if (c->out->nvars >= ARITH_MAX_VARS) {
+        c->ok = 0;
+        return 0;
+    }
+    u8 idx = c->out->nvars++;
+    c->out->vars[idx] = {name, hash(name)};
+    return idx;
+}
+
+static b32 acident(ArithComp *c, Str *name)
+{
+    u8 *s = c->p;
+    if (s >= c->end || !arithvarstart(*s)) return 0;
+    u8 *e = s + 1;
+    while (e < c->end && arithnumchar(*e)) e++;
+    if (e < c->end && *e == '[') { c->ok = 0; return 0; }
+    c->p  = e;
+    *name = span(s, e);
+    return 1;
+}
+
+static void accomp_comma(ArithComp *c);
+static void accomp_assign(ArithComp *c);
+
+static void accomp_primary(ArithComp *c)
+{
+    if (!c->ok || ++c->depth > 32) { c->ok = 0; return; }
+    acskip(c);
+    if (c->p >= c->end) { c->ok = 0; c->depth--; return; }
+    u8 ch = *c->p;
+    if (ch == '(') {
+        c->p++;
+        accomp_comma(c);
+        acskip(c);
+        if (!c->ok || c->p >= c->end || *c->p != ')') { c->ok = 0; c->depth--; return; }
+        c->p++;
+    } else if (digit(ch)) {
+        u8 *s = c->p;
+        u8 *e = s;
+        while (e < c->end && (arithnumchar(*e) || *e == '#')) e++;
+        Str tok = span(s, e);
+        i64 v = 0;
+        if (tok.len == 1 && tok[0] == '0') {
+            v = 0;
+        } else if (tok[0] != '0') {
+            u64 u = 0;
+            for (iz i = 0; i < tok.len; i++) {
+                if (!digit(tok[i])) { c->ok = 0; c->depth--; return; }
+                u = u*10 + (u64)(tok[i] - '0');
+            }
+            v = (i64)u;
+        } else {
+            c->ok = 0;
+            c->depth--;
+            return;
+        }
+        c->p = e;
+        acemit(c, AO_PUSH, 0, 0, v);
+    } else if (arithvarstart(ch)) {
+        Str name = {};
+        if (!acident(c, &name)) { c->ok = 0; c->depth--; return; }
+        acskip(c);
+        u8 slot = acvar(c, name);
+        if (c->p + 1 < c->end && c->p[0] == '+' && c->p[1] == '+') {
+            if (hasvarhook(name)) { c->ok = 0; c->depth--; return; }
+            c->p += 2;
+            c->nwrites++;
+            acemit(c, AO_POSTINC, slot);
+        } else if (c->p + 1 < c->end && c->p[0] == '-' && c->p[1] == '-') {
+            if (hasvarhook(name)) { c->ok = 0; c->depth--; return; }
+            c->p += 2;
+            c->nwrites++;
+            acemit(c, AO_POSTDEC, slot);
+        } else {
+            acemit(c, AO_LOAD, slot);
+        }
+    } else {
+        c->ok = 0;
+    }
+    c->depth--;
+}
+
+static void accomp_unary(ArithComp *c)
+{
+    if (!c->ok || ++c->depth > 32) { c->ok = 0; return; }
+    acskip(c);
+    if (c->p >= c->end) { c->ok = 0; c->depth--; return; }
+    if (c->p + 1 < c->end && ((c->p[0] == '+' && c->p[1] == '+') ||
+                              (c->p[0] == '-' && c->p[1] == '-'))) {
+        u8 op = c->p[0] == '+' ? AO_PREINC : AO_PREDEC;
+        c->p += 2;
+        acskip(c);
+        Str name = {};
+        if (!acident(c, &name) || hasvarhook(name)) { c->ok = 0; c->depth--; return; }
+        c->nwrites++;
+        acemit(c, op, acvar(c, name));
+    } else if (*c->p == '+') {
+        c->p++;
+        accomp_unary(c);
+    } else if (*c->p == '-') {
+        c->p++;
+        accomp_unary(c);
+        acemit(c, AO_NEG);
+    } else if (*c->p == '!') {
+        c->p++;
+        accomp_unary(c);
+        acemit(c, AO_NOT);
+    } else if (*c->p == '~') {
+        c->p++;
+        accomp_unary(c);
+        acemit(c, AO_BNOT);
+    } else {
+        accomp_primary(c);
+    }
+    c->depth--;
+}
+
+static void accomp_mul(ArithComp *c)
+{
+    accomp_unary(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p >= c->end) break;
+        if (c->p[0] == '*' && c->p + 1 < c->end && c->p[1] == '*') { c->ok = 0; return; }
+        if (c->p + 1 < c->end && c->p[1] == '=') break;
+        u8 op = 0;
+        if (*c->p == '*')      op = AO_MUL;
+        else if (*c->p == '/') op = AO_DIV;
+        else if (*c->p == '%') op = AO_MOD;
+        else break;
+        c->p++;
+        accomp_unary(c);
+        acemit(c, op);
+    }
+}
+
+static void accomp_add(ArithComp *c)
+{
+    accomp_mul(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p >= c->end) break;
+        if (c->p + 1 < c->end && (c->p[1] == '=' || c->p[1] == c->p[0])) break;
+        u8 op = 0;
+        if (*c->p == '+')      op = AO_ADD;
+        else if (*c->p == '-') op = AO_SUB;
+        else break;
+        c->p++;
+        accomp_mul(c);
+        acemit(c, op);
+    }
+}
+
+static void accomp_shift(ArithComp *c)
+{
+    accomp_add(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p + 1 >= c->end) break;
+        if (c->p + 2 < c->end && c->p[2] == '=') break;
+        u8 op = 0;
+        if (c->p[0] == '<' && c->p[1] == '<')      op = AO_LSH;
+        else if (c->p[0] == '>' && c->p[1] == '>') op = AO_RSH;
+        else break;
+        c->p += 2;
+        accomp_add(c);
+        acemit(c, op);
+    }
+}
+
+static void accomp_rel(ArithComp *c)
+{
+    accomp_shift(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p >= c->end) break;
+        u8 op = 0;
+        if (c->p + 1 < c->end && c->p[0] == '<' && c->p[1] == '=')      { op = AO_LE; c->p += 2; }
+        else if (c->p + 1 < c->end && c->p[0] == '>' && c->p[1] == '=') { op = AO_GE; c->p += 2; }
+        else if (*c->p == '<' && (c->p + 1 >= c->end || c->p[1] != '<')) { op = AO_LT; c->p++; }
+        else if (*c->p == '>' && (c->p + 1 >= c->end || c->p[1] != '>')) { op = AO_GT; c->p++; }
+        else break;
+        accomp_shift(c);
+        acemit(c, op);
+    }
+}
+
+static void accomp_eq(ArithComp *c)
+{
+    accomp_rel(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p + 1 >= c->end) break;
+        u8 op = 0;
+        if (c->p[0] == '=' && c->p[1] == '=')      { op = AO_EQ; c->p += 2; }
+        else if (c->p[0] == '!' && c->p[1] == '=') { op = AO_NE; c->p += 2; }
+        else break;
+        accomp_rel(c);
+        acemit(c, op);
+    }
+}
+
+static void accomp_band(ArithComp *c)
+{
+    accomp_eq(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p >= c->end || *c->p != '&') break;
+        if (c->p + 1 < c->end && (c->p[1] == '&' || c->p[1] == '=')) break;
+        c->p++;
+        accomp_eq(c);
+        acemit(c, AO_BAND);
+    }
+}
+
+static void accomp_bxor(ArithComp *c)
+{
+    accomp_band(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p >= c->end || *c->p != '^') break;
+        if (c->p + 1 < c->end && c->p[1] == '=') break;
+        c->p++;
+        accomp_band(c);
+        acemit(c, AO_BXOR);
+    }
+}
+
+static void accomp_bor(ArithComp *c)
+{
+    accomp_bxor(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p >= c->end || *c->p != '|') break;
+        if (c->p + 1 < c->end && (c->p[1] == '|' || c->p[1] == '=')) break;
+        c->p++;
+        accomp_bxor(c);
+        acemit(c, AO_BOR);
+    }
+}
+
+static void accomp_land(ArithComp *c)
+{
+    accomp_bor(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p + 1 >= c->end || c->p[0] != '&' || c->p[1] != '&') break;
+        c->p += 2;
+        i32 j = acemit(c, AO_JZ);
+        accomp_bor(c);
+        acemit(c, AO_BOOL);
+        if (c->ok) c->out->inst[j].target = c->out->ninst;
+    }
+}
+
+static void accomp_lor(ArithComp *c)
+{
+    accomp_land(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p + 1 >= c->end || c->p[0] != '|' || c->p[1] != '|') break;
+        c->p += 2;
+        i32 j = acemit(c, AO_JNZ);
+        accomp_land(c);
+        acemit(c, AO_BOOL);
+        if (c->ok) c->out->inst[j].target = c->out->ninst;
+    }
+}
+
+static void accomp_cond(ArithComp *c)
+{
+    accomp_lor(c);
+    if (!c->ok) return;
+    acskip(c);
+    if (c->p < c->end && *c->p == '?') {
+        c->p++;
+        i32 jz = acemit(c, AO_JZPOP);
+        accomp_comma(c);
+        acskip(c);
+        if (!c->ok || c->p >= c->end || *c->p != ':') { c->ok = 0; return; }
+        c->p++;
+        i32 jmp = acemit(c, AO_JMP);
+        if (c->ok) c->out->inst[jz].target = c->out->ninst;
+        accomp_cond(c);
+        if (c->ok) c->out->inst[jmp].target = c->out->ninst;
+    }
+}
+
+static void accomp_assign(ArithComp *c)
+{
+    acskip(c);
+    u8 *save = c->p;
+    if (save < c->end && arithvarstart(*save)) {
+        Str name = {};
+        if (acident(c, &name)) {
+            acskip(c);
+            u8 op = 0;
+            u8 *after = c->p;
+            if (after < c->end && after[0] == '=' && (after + 1 >= c->end || after[1] != '=')) {
+                op = AO_STORE;
+                after += 1;
+            } else if (after + 1 < c->end && after[1] == '=' &&
+                       (after[0]=='+' || after[0]=='-' || after[0]=='*' || after[0]=='/' ||
+                        after[0]=='%' || after[0]=='&' || after[0]=='^' || after[0]=='|')) {
+                op = after[0];
+                after += 2;
+            } else if (after + 2 < c->end && after[2] == '=' &&
+                       ((after[0]=='<' && after[1]=='<') || (after[0]=='>' && after[1]=='>'))) {
+                op = after[0] == '<' ? AO_LSH : AO_RSH;
+                after += 3;
+            }
+            if (op) {
+                if (hasvarhook(name)) { c->ok = 0; return; }
+                c->p = after;
+                u8 slot = acvar(c, name);
+                accomp_assign(c);
+                c->nwrites++;
+                if (op == AO_STORE) {
+                    acemit(c, AO_STORE, slot);
+                } else {
+                    acemit(c, AO_OPASSIGN, slot, (i32)op);
+                }
+                return;
+            }
+        }
+        c->p = save;
+    }
+    accomp_cond(c);
+}
+
+static void accomp_comma(ArithComp *c)
+{
+    accomp_assign(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p >= c->end || *c->p != ',') break;
+        c->p++;
+        acemit(c, AO_POP);
+        accomp_assign(c);
+    }
+}
+
+static b32 arithfastload(Shell *sh, Str name, u64 h, i64 *out)
+{
+    Var *v = findvarhash(sh, name, h);
+    if (!v || !v->top) {
+        if (sh->opt[O_NOUNSET]) return 0;
+        *out = 0;
+        return 1;
+    }
+    Value *val = v->top;
+    if (val->dyn || val->arr || (val->attrs & V_NAMEREF)) return 0;
+    if (val->hasnum) {
+        *out = val->num;
+        return 1;
+    }
+    if (!val->str.data) {
+        if (sh->opt[O_NOUNSET]) return 0;
+        *out = 0;
+        return 1;
+    }
+    if (!val->str.len) {
+        *out = 0;
+        return 1;
+    }
+    return parsecani64(val->str, out);
+}
+
+static b32 arithfaststore(Shell *sh, Str name, u64 h, i64 num)
+{
+    Store *st = sh->store;
+    Var   *v  = findvarhash(sh, name, h);
+    if (!v) v = upsertvar(sh, name);
+    Value *val = v->top;
+    if (val) {
+        if (val->dyn || val->arr || anyref(val) ||
+                (val->attrs & (V_READONLY|V_NAMEREF|V_LOWER|V_UPPER|V_CAPITAL|V_NOASSIGN))) {
+            return 0;
+        }
+        if ((byte *)val < st->mark) val = ownvalue(sh, &v->top);
+        if (val->str.data) {
+            if ((byte *)val->str.data >= st->mark) sfreestr(st, val->str);
+            val->str = {};
+        }
+    } else {
+        val = (Value *)salloc(st, sizeof(Value));
+        jset(st, &v->top, val);
+    }
+    val->num    = num;
+    val->hasnum = 1;
+    if (sh->opt[O_ALLEXPORT]) val->attrs |= V_EXPORT;
+    if (val->attrs & V_EXPORT) sh->exportgen++;
+    return 1;
+}
+
+static b32 arithfast(Shell *sh, Str expr, i64 *out)
+{
+    if (!expr.len || expr.len > ARITH_MAX_EXPR || sh->arith) return 0;
+    Sched *s = sh->sched;
+    if (!s) return 0;
+    if (!s->arith) {
+        iz need = ARITH_CACHE_N * (iz)sizeof(ArithCache);
+        byte *limit = s->a.mem ? s->a.mem->limit : s->a.end;
+        if (limit - s->a.beg < 4*need) return 0;
+        s->arith = alloc<ArithCache>(&s->a, ARITH_CACHE_N);
+    }
+    u64 h = hash(expr);
+    ArithCache *e = 0;
+    for (i32 i = 0; i < ARITH_CACHE_N; i++) {
+        ArithCache *c = s->arith + i;
+        if (c->valid && c->hash == h && c->len == expr.len &&
+                compare(Str{c->expr, c->len}, expr) == 0) {
+            e = c;
+            break;
+        }
+    }
+    if (!e) {
+        e = s->arith + s->nextarith;
+        s->nextarith = (s->nextarith + 1) % ARITH_CACHE_N;
+        copybytes(e->expr, expr.data, expr.len);
+        e->hash  = h;
+        e->len   = (i32)expr.len;
+        e->ninst = 0;
+        e->nvars = 0;
+        ArithComp comp = {};
+        comp.out = e;
+        comp.p   = e->expr;
+        comp.end = e->expr + e->len;
+        comp.ok  = 1;
+        accomp_comma(&comp);
+        acskip(&comp);
+        b32 safe = comp.ok && comp.p == comp.end && e->ninst > 0 &&
+                   (comp.nwrites == 0 ||
+                    (comp.nwrites == 1 &&
+                     (e->ninst == 1 ||
+                      e->inst[e->ninst-1].op == AO_STORE ||
+                      e->inst[e->ninst-1].op == AO_OPASSIGN)));
+        e->valid = safe ? 1 : 2;
+    }
+    if (e->valid != 1) return 0;
+
+    i64 stk[ARITH_MAX_INST];
+    i32 sp = 0;
+    i32 n  = e->ninst;
+    for (i32 pc = 0; pc < n; pc++) {
+        ArithInst ins = e->inst[pc];
+        switch (ins.op) {
+        case AO_PUSH:
+            stk[sp++] = ins.imm;
+            break;
+        case AO_LOAD: {
+            ArithVar vr = e->vars[ins.slot];
+            i64 v = 0;
+            if (!arithfastload(sh, vr.name, vr.hash, &v)) return 0;
+            stk[sp++] = v;
+        } break;
+        case AO_STORE: {
+            ArithVar vr = e->vars[ins.slot];
+            i64 v = stk[sp - 1];
+            if (!arithfaststore(sh, vr.name, vr.hash, v)) return 0;
+        } break;
+        case AO_PREINC:
+        case AO_PREDEC:
+        case AO_POSTINC:
+        case AO_POSTDEC: {
+            ArithVar vr = e->vars[ins.slot];
+            i64 oldv = 0;
+            if (!arithfastload(sh, vr.name, vr.hash, &oldv)) return 0;
+            i64 newv = (ins.op == AO_PREINC || ins.op == AO_POSTINC)
+                       ? (i64)((u64)oldv + 1ULL) : (i64)((u64)oldv - 1ULL);
+            if (!arithfaststore(sh, vr.name, vr.hash, newv)) return 0;
+            stk[sp++] = (ins.op == AO_POSTINC || ins.op == AO_POSTDEC) ? oldv : newv;
+        } break;
+        case AO_OPASSIGN: {
+            ArithVar vr = e->vars[ins.slot];
+            i64 rhs  = stk[sp - 1];
+            i64 oldv = 0;
+            if (!arithfastload(sh, vr.name, vr.hash, &oldv)) return 0;
+            i64 newv = 0;
+            switch (ins.target) {
+            case '+': newv = (i64)((u64)oldv + (u64)rhs); break;
+            case '-': newv = (i64)((u64)oldv - (u64)rhs); break;
+            case '*': newv = (i64)((u64)oldv * (u64)rhs); break;
+            case '/': if (!rhs) return 0; newv = arithdiv('/', oldv, rhs); break;
+            case '%': if (!rhs) return 0; newv = arithdiv('%', oldv, rhs); break;
+            case '&': newv = oldv & rhs; break;
+            case '^': newv = oldv ^ rhs; break;
+            case '|': newv = oldv | rhs; break;
+            case AO_LSH: newv = arithshift(AR_LSH, oldv, rhs); break;
+            case AO_RSH: newv = arithshift(AR_RSH, oldv, rhs); break;
+            default: return 0;
+            }
+            if (!arithfaststore(sh, vr.name, vr.hash, newv)) return 0;
+            stk[sp - 1] = newv;
+        } break;
+        case AO_ADD:  sp--; stk[sp-1] = (i64)((u64)stk[sp-1] + (u64)stk[sp]); break;
+        case AO_SUB:  sp--; stk[sp-1] = (i64)((u64)stk[sp-1] - (u64)stk[sp]); break;
+        case AO_MUL:  sp--; stk[sp-1] = (i64)((u64)stk[sp-1] * (u64)stk[sp]); break;
+        case AO_DIV:  sp--; if (!stk[sp]) return 0; stk[sp-1] = arithdiv('/', stk[sp-1], stk[sp]); break;
+        case AO_MOD:  sp--; if (!stk[sp]) return 0; stk[sp-1] = arithdiv('%', stk[sp-1], stk[sp]); break;
+        case AO_LSH:  sp--; stk[sp-1] = arithshift(AR_LSH, stk[sp-1], stk[sp]); break;
+        case AO_RSH:  sp--; stk[sp-1] = arithshift(AR_RSH, stk[sp-1], stk[sp]); break;
+        case AO_LT:   sp--; stk[sp-1] = stk[sp-1] <  stk[sp]; break;
+        case AO_LE:   sp--; stk[sp-1] = stk[sp-1] <= stk[sp]; break;
+        case AO_GT:   sp--; stk[sp-1] = stk[sp-1] >  stk[sp]; break;
+        case AO_GE:   sp--; stk[sp-1] = stk[sp-1] >= stk[sp]; break;
+        case AO_EQ:   sp--; stk[sp-1] = stk[sp-1] == stk[sp]; break;
+        case AO_NE:   sp--; stk[sp-1] = stk[sp-1] != stk[sp]; break;
+        case AO_BAND: sp--; stk[sp-1] = stk[sp-1] &  stk[sp]; break;
+        case AO_BXOR: sp--; stk[sp-1] = stk[sp-1] ^  stk[sp]; break;
+        case AO_BOR:  sp--; stk[sp-1] = stk[sp-1] |  stk[sp]; break;
+        case AO_NEG:  stk[sp-1] = (i64)(0ULL - (u64)stk[sp-1]); break;
+        case AO_NOT:  stk[sp-1] = !stk[sp-1]; break;
+        case AO_BNOT: stk[sp-1] = ~stk[sp-1]; break;
+        case AO_POP:  sp--; break;
+        case AO_JZ:
+            if (!stk[sp-1]) { stk[sp-1] = 0; pc = ins.target - 1; }
+            else sp--;
+            break;
+        case AO_JNZ:
+            if (stk[sp-1]) { stk[sp-1] = 1; pc = ins.target - 1; }
+            else sp--;
+            break;
+        case AO_JZPOP:
+            if (!stk[--sp]) pc = ins.target - 1;
+            break;
+        case AO_JMP:
+            pc = ins.target - 1;
+            break;
+        case AO_BOOL:
+            stk[sp-1] = stk[sp-1] != 0;
+            break;
+        default:
+            return 0;
+        }
+    }
+    *out = stk[sp - 1];
+    return 1;
+}
+
 static Arith arithrun(Shell *sh, Arena *a, Str expr, b32 *readonly, Str who = {})
 {
+    i64 fastval = 0;
+    if (arithfast(sh, expr, &fastval)) {
+        Arith r = {};
+        r.value = fastval;
+        r.ok    = 1;
+        *readonly = 0;
+        return r;
+    }
     ShellArith c = {};
     c.sh     = sh;
     c.a      = a;

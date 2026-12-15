@@ -127,7 +127,39 @@ struct Sigproc {
 
 struct Editor;  // edit.cpp
 
+struct ArithVar {
+    Str name;
+    u64 hash;
+};
+
+struct ArithInst {
+    u8  op;
+    u8  slot;
+    i32 target;
+    i64 imm;
+};
+
+enum : i32 {
+    ARITH_CACHE_N  = 16,
+    ARITH_MAX_EXPR = 128,
+    ARITH_MAX_INST = 64,
+    ARITH_MAX_VARS = 16,
+};
+
+struct ArithCache {
+    u8        expr[ARITH_MAX_EXPR];
+    u64       hash;
+    i32       len;
+    u8        valid;   // 1: compiled, 2: declined
+    u8        ninst;
+    u8        nvars;
+    ArithVar  vars[ARITH_MAX_VARS];
+    ArithInst inst[ARITH_MAX_INST];
+};
+
 struct Sched {
+    ArithCache *arith;
+    iz nextarith;
     Os     *os;
     Arena   a;           // tasks, fibers and pipes; pooled, never reset
     Task    main;        // the thread's own fiber
