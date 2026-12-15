@@ -609,9 +609,6 @@ static i32 globcmp(GlobKey *a, GlobKey *b)
     GlobKey *y = a->rev ? a : b;
     i32 c = 0;
     switch (a->how) {
-    case GS_NONE:
-    case GS_NAME:
-        break;
     case GS_NUMERIC:
         if (x->num && y->num) return cmpi64(x->key, y->key);
         if (x->num != y->num) return x->num ? -1 : 1;
@@ -636,6 +633,12 @@ static void sortglob(Shell *sh, Arena scratch, Slice<Str> m)
     b32 rev = how & GS_REVERSE;
     how &= ~GS_REVERSE;
     if (how==GS_NOSORT || m.len<2) return;
+    if (how==GS_NONE || how==GS_NAME) {
+        sort(m.data, m.len, [rev](Str *a, Str *b) {
+            return rev ? compare(*b, *a)<0 : compare(*a, *b)<0;
+        }, scratch);
+        return;
+    }
     GlobKey *k = alloc<GlobKey>(&scratch, m.len);
     for (iz i = 0; i < m.len; i++) {
         k[i].name = m[i];
@@ -654,7 +657,7 @@ static void sortglob(Shell *sh, Arena scratch, Slice<Str> m)
             }
             k[i].num = num;
             k[i].key = v;
-        } else if (how != GS_NAME && how != GS_NONE) {
+        } else {
             Arena t  = scratch;
             Stat  st = pathstat(sh, t, m[i], 1|W_GLOB|ST_NOEXEC);
             i64   v  = -1;
@@ -689,11 +692,13 @@ static Slice<Str> glob(Shell *sh, Arena *a, Str pat)
     GlobRes r = globfile(&g, pat, sh->shopt[S_GLOBSTAR] ? GX_STAR : 0);
 
     Slice<Str> out = {};
-    if (r.err) return out;
+    if (r.err || !r.v.len) return out;
     Str ign = getplain(sh, a, "GLOBIGNORE").value;
+    out.data = alloc<Str>(a, r.v.len);
+    out.cap = r.v.len;
     for (iz i = 0; i < r.v.len; i++) {
         if (!ign.len || !globignored(sh, r.v[i].name, ign, *a)) {
-            out = push(a, out, r.v[i].name);
+            out.data[out.len++] = r.v[i].name;
         }
     }
     sortglob(sh, *a, out);
