@@ -714,14 +714,42 @@ static Str finish(Buf *b)
 
 // Stable merge sort
 
-template<typename T>
-static void sort(T *a, iz n, b32 (*less)(T *, T *), Arena scratch)
+template<typename T, typename Less>
+static void sort(T *a, iz n, Less less, Arena scratch)
 {
-    if (n < 2) {
+    if (n < 2) return;
+    // Directory listings often arrive sorted or reversed. Only reverse
+    // a strictly decreasing sequence, so ties retain their input order.
+    b32 desc = less(a+1, a);
+    iz end = 2;
+    while (end<n && less(a+end, a+end-1)==desc) end++;
+    if (end == n) {
+        if (desc) {
+            for (iz i = 0; i < n/2; i++) {
+                T t = a[i];
+                a[i] = a[n-1-i];
+                a[n-1-i] = t;
+            }
+        }
         return;
     }
+    // Insertion sort small runs, then alternate the merge destination.
+    enum { RUN = 12 };
+    for (iz lo = 0; lo < n; lo += RUN) {
+        for (iz i = lo+1; i<n && i<lo+RUN; i++) {
+            T v = a[i];
+            iz j = i;
+            while (j>lo && less(&v, a+j-1)) {
+                a[j] = a[j-1];
+                j--;
+            }
+            a[j] = v;
+        }
+    }
+    if (n <= RUN) return;
+    T *out = a;
     T *tmp = alloc<T>(&scratch, n);
-    for (iz width = 1; width < n; width *= 2) {
+    for (iz width = RUN; width < n; width *= 2) {
         for (iz lo = 0; lo < n; lo += 2*width) {
             iz mid = lo+width < n ? lo+width : n;
             iz hi  = lo+2*width < n ? lo+2*width : n;
@@ -732,8 +760,9 @@ static void sort(T *a, iz n, b32 (*less)(T *, T *), Arena scratch)
             while (i < mid) tmp[k++] = a[i++];
             while (j < hi)  tmp[k++] = a[j++];
         }
-        for (iz i = 0; i < n; i++) {
-            a[i] = tmp[i];
-        }
+        T *t = a;
+        a = tmp;
+        tmp = t;
     }
+    if (a != out) copybytes(out, a, n*(iz)sizeof(T));
 }
