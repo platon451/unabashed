@@ -1587,6 +1587,33 @@ static b32 setvar(Shell *sh, Arena scratch, Str name, Str value, i32 flags = 0)
     return 1;
 }
 
+// Fast path for arithmetic assignments to plain scalars, avoiding fmti64 and
+// store allocations when the target is an ordinary scalar variable.
+static b32 setvarint(Shell *sh, Arena scratch, Str name, i64 num, i32 flags = 0)
+{
+    if (!(flags & (SV_APPEND|SV_GLOBAL|SV_ATDEPTH|SV_UNDERTEMP))) {
+        Store *st  = sh->store;
+        Var   *var = findvar(sh, name);
+        Value *top = var ? var->top : 0;
+        if (!top || (!top->dyn && !top->arr && !anyref(top) &&
+                     !(top->attrs & (V_READONLY|V_NAMEREF|V_LOWER|V_UPPER|V_CAPITAL|V_NOASSIGN)))) {
+            if (!var) var = upsertvar(sh, name);
+            Value *val = top ? ownvalue(sh, &var->top) : (Value *)salloc(st, sizeof(Value));
+            if (!top) jset(st, &var->top, val);
+            Str old = val->str;
+            val->str    = {};
+            val->num    = num;
+            val->hasnum = 1;
+            if ((byte *)old.data >= st->mark) {
+                sfreestr(st, old);
+            }
+            assigned(sh, val, var->name, flags);
+            return 1;
+        }
+    }
+    return setvar(sh, scratch, name, fmti64(&scratch, num), flags);
+}
+
 // Set attributes on the visible binding, creating it unset if needed.
 // Turning on V_ARRAY or V_ASSOC converts the value.
 static Value *setattrs(Shell *sh, Str name, u32 on, u32 off)

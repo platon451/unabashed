@@ -491,11 +491,22 @@ static Str arithget(void *ctx, ArithRef *ref, b32 *isset, Arena *a)
     return g.value;
 }
 
+static b32 arithgetint(void *ctx, ArithRef *ref, i64 *out)
+{
+    ShellArith *c = (ShellArith *)ctx;
+    Value *v = rawlookup(c->sh, ref->name);
+    if (v && v->hasnum && !v->dyn && !v->arr && !(v->attrs & V_NAMEREF)) {
+        *out = v->num;
+        return 1;
+    }
+    return 0;
+}
+
 static Str arithset(void *ctx, ArithRef *ref, i64 value, Arena *a)
 {
     ShellArith *c = (ShellArith *)ctx;
-    Str v = fmti64(a, value);
     if (ref->hassub) {
+        Str v = fmti64(a, value);
         Value *var = lookup(c->sh, ref->name);
         b32    assoc = isassoc(var);
         if (!ref->sub.len || (assoc && !c->rawsub && openquote(ref->sub))) {
@@ -522,7 +533,7 @@ static Str arithset(void *ctx, ArithRef *ref, i64 value, Arena *a)
         }
         return {};
     }
-    if (!setvar(c->sh, *a, ref->name, v, SV_QUIET)) {
+    if (!setvarint(c->sh, *a, ref->name, value, SV_QUIET)) {
         Value *t = lookup(c->sh, ref->name);
         if (!t || !(t->attrs & V_READONLY)) return {};  // reported
         // under set -e bash's err_readonly ends the shell at once
@@ -560,6 +571,7 @@ static Arith arithrun(Shell *sh, Arena *a, Str expr, b32 *readonly, Str who = {}
     ArithEnv env = {};
     env.ctx     = &c;
     env.get     = arithget;
+    env.getint  = arithgetint;
     env.set     = arithset;
     env.nounset = sh->opt[O_NOUNSET];
     if (who == "let") env.literalsub = arithliteralsub;
