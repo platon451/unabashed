@@ -856,8 +856,7 @@ static b32 importnative(Shell *sh, OsInfo *info, Arena scratch)
         for (iz k = 0; k < name.len; k++) name[k] = upcase(name[k]);
         Str value = c.tail;
         if (name!="COMSPEC" && name!="SYSTEMROOT") value = slashify(&scratch, value, '/');
-        setvar(sh, scratch, name, value, SV_FORCE|importhook(name));
-        setattrs(sh, name, V_EXPORT, 0);
+        setvar(sh, scratch, name, value, SV_FORCE|SV_EXPORT|importhook(name));
     }
     return 1;
 }
@@ -876,17 +875,14 @@ static void initwinvars(Shell *sh, Arena scratch)
         PathCtx c = pathctx(sh, a, {});
         Str     h = msys ? envtoposix(&c, a, "HOME", prof.value)
                          : slashify(a, prof.value, '/');
-        setvar(sh, scratch, "HOME", h);
-        if (msys) setattrs(sh, "HOME", V_EXPORT, 0);
+        setvar(sh, scratch, "HOME", h, msys ? SV_EXPORT : 0);
     }
     if (msys) {
         if (!getplain(sh, a, "TERM").set) {
-            setvar(sh, scratch, "TERM", "xterm-256color");
-            setattrs(sh, "TERM", V_EXPORT, 0);
+            setvar(sh, scratch, "TERM", "xterm-256color", SV_EXPORT);
         }
         if (!getplain(sh, a, "PATH").set) {
-            setvar(sh, scratch, "PATH", "/usr/bin");
-            setattrs(sh, "PATH", V_EXPORT, 0);
+            setvar(sh, scratch, "PATH", "/usr/bin", SV_EXPORT);
         }
         return;
     }
@@ -901,8 +897,7 @@ static void initwinvars(Shell *sh, Arena scratch)
     // exported unless inherited, tells its programs that a shell already
     // expanded their arguments, and that they are in its environment
     if (!getplain(sh, a, "BB_GLOBBING").set) {
-        setvar(sh, scratch, "BB_GLOBBING", "0");
-        setattrs(sh, "BB_GLOBBING", V_EXPORT, 0);
+        setvar(sh, scratch, "BB_GLOBBING", "0", SV_EXPORT);
     }
     if (!getplain(sh, a, "PATH").set) {
         Str dir = takehead(sh->exe, sh->exe.len-lastpart(sh->exe).len);
@@ -931,8 +926,7 @@ static void initvars(Shell *sh, OsInfo *info, Arena scratch)
         }
         if (!c.ok) continue;
         if (msys && !importmsys(sh, &scratch, &c.head, &c.tail)) continue;
-        setvar(sh, scratch, c.head, c.tail, SV_FORCE|importhook(c.head));
-        setattrs(sh, c.head, V_EXPORT, 0);
+        setvar(sh, scratch, c.head, c.tail, SV_FORCE|SV_EXPORT|importhook(c.head));
     }
     Arena *a = &scratch;
     Got g;

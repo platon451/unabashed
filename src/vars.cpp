@@ -830,6 +830,7 @@ enum : i32 {  // setvar flags
     SV_NEWLOCAL = 1<<7,  // a local just made: lists expand without it
     SV_ATDEPTH  = 1<<8,  // the binding at function depth flags>>16
     SV_NOHOOK   = 1<<9,  // no variable hook: the caller runs its own
+    SV_EXPORT   = 1<<10, // also mark V_EXPORT
 };
 
 static void varchanged(Shell *, Str name);
@@ -891,12 +892,18 @@ static Str assignedvalue(Shell *sh, Arena *scratch, u32 attrs, Str old, Str valu
 
 static void assigned(Shell *sh, Value *val, Str name, i32 flags = 0)
 {
-    if (sh->opt[O_ALLEXPORT]) {
+    if (sh->opt[O_ALLEXPORT] || (flags & SV_EXPORT)) {
         val->attrs |= V_EXPORT;
-        sh->dynexported |= dyncellular(val->dyn);
+        if (dyncellular(val->dyn)) {
+            if (flags & SV_EXPORT) sh->envvalid &= ~((u32)1 << val->dyn);
+            sh->dynexported = 1;
+        }
     }
     if (val->attrs & V_EXPORT) {
         sh->exportgen++;
+    }
+    if ((flags & SV_EXPORT) && name.len==1 && name[0]=='_') {
+        sh->lastargdirty = 1;
     }
     if (!(flags & SV_NOHOOK) || name=="_") {
         varchanged(sh, name);  // $_ is no longer dynamic regardless
@@ -1599,7 +1606,7 @@ static b32 setvar(Shell *sh, Arena scratch, Str name, Str value, i32 flags = 0)
     }
     u64 gen = sh->exportgen;
     assigned(sh, val, name, flags);
-    if (dyn && hook) sh->exportgen = gen;
+    if (dyn && hook && !(flags & SV_EXPORT)) sh->exportgen = gen;
     return 1;
 }
 
