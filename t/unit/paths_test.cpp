@@ -306,9 +306,11 @@ static void wantmissing(PathCtx *ctx, Arena scratch, Str path)
 static void testnative(Arena scratch)
 {
     PathCtx ctx = {};
-    ctx.mode = PM_NATIVE;
-    ctx.cwd  = "C:/work/dir";
-    ctx.drivecwd['D'-'A'] = "D:/d/cwd";
+    Str dcwd[26] = {};
+    dcwd['D'-'A'] = "D:/d/cwd";
+    ctx.mode     = PM_NATIVE;
+    ctx.cwd      = "C:/work/dir";
+    ctx.drivecwd = dcwd;
     Arena a = scratch;
 
     want(&ctx, a, "/x",              PK_FILE, "C:/x");

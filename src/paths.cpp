@@ -37,12 +37,12 @@ struct PathCtx {
     Slice<Mount> mounts;        // from initmounts
     Str          cygdrive;      // drive prefix ending in '/', null for "/"
     Str          cwd;           // native working directory (POSIX in PM_POSIX)
-    Str          drivecwd[26];  // per-drive directories (=X: variables)
     Str          temp;          // canonical %TEMP%, for usertemp mounts
     u32          drives;        // existing drives, bit 0 for A:, 0 if unknown
     i64          pid;           // our pid as /proc names it, for /dev/fd/N
     i64          bashpid;       // a subshell's BASHPID, also ours, or 0
     Str          windir;        // the Windows directory, for children
+    Str         *drivecwd;      // optional 26-entry per-drive directories (=X:)
 };
 
 enum : i32 {  // PathRes kinds
@@ -967,7 +967,7 @@ static PathRes virtualpath(PathCtx *ctx, Arena *a, Str p);
 // the working directory if on that drive, else the drive root.
 static Str drivecwd(PathCtx *ctx, Arena *a, u8 drive)
 {
-    Str d = ctx->drivecwd[upcase(drive) - 'A'];
+    Str d = ctx->drivecwd ? ctx->drivecwd[upcase(drive) - 'A'] : Str{};
     if (d.len) return d;
     if (hasdrive(ctx->cwd) && upcase(ctx->cwd[0])==upcase(drive)) return ctx->cwd;
     Str r = clone(a, Str("X:/"));

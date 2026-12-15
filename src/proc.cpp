@@ -273,7 +273,10 @@ static PathCtx *copypaths(Arena *a, PathCtx *p)
     }
     r->cygdrive = clone(a, p->cygdrive);
     r->cwd      = clone(a, p->cwd);
-    for (i32 i = 0; i < 26; i++) r->drivecwd[i] = clone(a, p->drivecwd[i]);
+    if (p->drivecwd) {
+        r->drivecwd = alloc<Str>(a, 26);
+        for (i32 i = 0; i < 26; i++) r->drivecwd[i] = clone(a, p->drivecwd[i]);
+    }
     r->temp     = clone(a, p->temp);
     r->windir   = clone(a, p->windir);
     return r;
