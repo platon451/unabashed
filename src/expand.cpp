@@ -1377,7 +1377,7 @@ static Got getelem(Shell *sh, Arena *a, Str name, Str sub)
 // Does the variable have a value, or for an array, has it been assigned?
 static b32 valuevisible(Value *v)
 {
-    return v && (v->str.data || v->dyn || (v->arr && v->arr->isset));
+    return v && (v->str.data || v->hasnum || v->dyn || (v->arr && v->arr->isset));
 }
 
 // Is the variable associative: an array with keys, one declared -A
@@ -3812,7 +3812,7 @@ static Sub evalsub(Shell *sh, Arena *a, Str name, Str sub, Str word, b32 raw = 0
     }
     if (r.idx < 0) {
         v = lookup(sh, name);  // the subscript may have run code
-        i64 top = v && v->arr ? amax(v->arr) : v && v->str.data ? 0 : -1;
+        i64 top = v && v->arr ? amax(v->arr) : v && (v->str.data || v->hasnum) ? 0 : -1;
         r.idx = (i64)((u64)r.idx + (u64)top + 1);  // wraps, as bash
         if (r.idx < 0) {
             if (word.data) badarraysub(sh, *a, word);

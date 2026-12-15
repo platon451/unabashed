@@ -868,7 +868,7 @@ static void printdecl(Shell *sh, Arena *a, Str name, Value *v, Str cmd = {})
         bprint(sh, "\n");
         return;
     }
-    Str val = v->dyn ? dynvalue(sh, a, v) : v->str;
+    Str val = v->dyn ? dynvalue(sh, a, v) : valstr(a, v);
     if (val.data) {
         bprint(sh, "=");
         bprint(sh, quotevalue(a, val));
@@ -888,8 +888,8 @@ static void printassign(Shell *sh, Arena *a, Str name, Value *v)
         bprint(sh, "\n");
         return;
     }
-    if (!v->str.data && !v->dyn) return;
-    Str val = v->dyn ? dynvalue(sh, a, v) : v->str;
+    if (!v->str.data && !v->hasnum && !v->dyn) return;
+    Str val = v->dyn ? dynvalue(sh, a, v) : valstr(a, v);
     if (!val.data) return;
     bprint(sh, name);
     bprint(sh, "=");
@@ -1412,10 +1412,12 @@ static i32 declarelike(Shell *sh, Str *args, iz nargs, Arena scratch, Str name,
             // var=value export var: as bash, the temporary value and the
             // attribute reach the variable beneath, which outlives it
             Value *under = belowtemp(sh, vname, cur);
-            Str    v     = eq<a.len && !append ? val : cur->str;
+            Str    v     = eq<a.len && !append ? val : valstr(&scratch, cur);
             Str    old   = under->str;
-            under->str   = sclone(sh->store, v);
-            under->dyn   = 0;
+            under->str    = sclone(sh->store, v);
+            under->hasnum = 0;
+            under->num    = 0;
+            under->dyn    = 0;
             under->attrs |= (cur->attrs & ~(V_TEMP|V_LOCAL)) | (on & (V_EXPORT|V_READONLY));
             if ((byte *)old.data >= sh->store->mark) sfreestr(sh->store, old);
             sh->exportgen++;
@@ -1425,7 +1427,7 @@ static i32 declarelike(Shell *sh, Str *args, iz nargs, Arena scratch, Str name,
         if (mklocal) {
             makelocal(sh, &scratch, vname, inherit);
             cur = rawlookup(sh, vname);
-            if (cur && !cur->str.data && !cur->arr) cur = 0;
+            if (cur && !cur->str.data && !cur->hasnum && !cur->arr) cur = 0;
         }
         b32 isarr   = cur && cur->arr && !cur->arr->bucket;
         b32 isassoc = cur && cur->arr && cur->arr->bucket;
@@ -1450,11 +1452,14 @@ static i32 declarelike(Shell *sh, Str *args, iz nargs, Arena scratch, Str name,
             continue;
         }
         if (onref && eq==a.len && self && !(self->attrs & V_NAMEREF) &&
-                self->str.data && !validnameref(self->str)) {
-            Str msg = concat3(&scratch, "`", self->str, "': invalid variable name for name reference");
-            builtinerror(sh, scratch, who, msg);
-            status = 1;
-            continue;
+                (self->str.data || self->hasnum)) {
+            Str ss = valstr(&scratch, self);
+            if (!validnameref(ss)) {
+                Str msg = concat3(&scratch, "`", ss, "': invalid variable name for name reference");
+                builtinerror(sh, scratch, who, msg);
+                status = 1;
+                continue;
+            }
         }
         b32 isref = self && (self->attrs & V_NAMEREF);
         if (isref && !onref && !(off & V_NAMEREF) && eq<a.len && !validnameref(val)) {
@@ -5375,7 +5380,7 @@ static void compvars(Var *v, b32 exported, Arena *a, Slice<Str> *out)
 {
     if (!v) return;
     Value *t = v->top;
-    if (t && (t->str.data || t->arr || t->dyn) && (!exported || (t->attrs & V_EXPORT))) {
+    if (t && (t->str.data || t->hasnum || t->arr || t->dyn) && (!exported || (t->attrs & V_EXPORT))) {
         *out = push(a, *out, v->name);
     }
     for (i32 i = 0; i < 4; i++) compvars(v->child[i], exported, a, out);

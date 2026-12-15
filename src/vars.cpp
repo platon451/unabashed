@@ -41,11 +41,75 @@ struct Value {
     Value *below;    // the binding this one shadows
     i32    depth;    // function depth of the binding, 0 for global
     u32    attrs;
-    Str    str;      // null data: declared without a value
+    Str    str;      // null data: declared without a value (unless hasnum)
     Array *arr;      // V_ARRAY or V_ASSOC: the elements
     i32    dyn;
+    u8     hasnum;   // 1: numeric value in num (str may be null until materialized)
     i64    base;     // DYN_SECONDS: assigned value's offset
+    i64    num;      // native i64 when hasnum!=0 (only plain scalars: !dyn && !arr)
 };
+
+static Str fmti64(Arena *, i64);
+
+static b32 valisset(Value *v)
+{
+    return v && (v->str.data || v->hasnum);
+}
+
+static Str valstr(Arena *a, Value *v)
+{
+    return v->hasnum && !v->str.data ? fmti64(a, v->num) : v->str;
+}
+
+static Str sclonei64(Store *st, i64 n)
+{
+    u8  buf[24];
+    u8 *end = buf + countof(buf);
+    u8 *beg = end;
+    i64 t   = n<0 ? n : -n;
+    do {
+        *--beg = (u8)('0' - t%10);
+    } while (t /= 10);
+    if (n < 0) *--beg = '-';
+    return sclone(st, span(beg, end));
+}
+
+// True if s is a canonical decimal i64 that fmti64() reproduces identically
+// ("0", or "-?[1-9][0-9]*" fitting in i64).
+static b32 parsecani64(Str s, i64 *out)
+{
+    if (!s.len || s.len > 19) return 0;
+    iz  i   = 0;
+    b32 neg = 0;
+    if (s[0] == '-') {
+        neg = 1;
+        i   = 1;
+        if (i == s.len) return 0;
+    }
+    u8 d0 = s[i];
+    if (d0 == '0') {
+        if (neg || s.len != 1) return 0;
+        *out = 0;
+        return 1;
+    }
+    if (d0 < '1' || d0 > '9') return 0;
+    u64 n = (u64)(d0 - '0');
+    for (i++; i < s.len; i++) {
+        u8 c = s[i];
+        if (c < '0' || c > '9') return 0;
+        u64 d = (u64)(c - '0');
+        if (n > 922337203685477580ULL) return 0;
+        n = n * 10 + d;
+    }
+    if (neg) {
+        if (n > 9223372036854775808ULL) return 0;
+        *out = (i64)(0ULL - n);
+    } else {
+        if (n > 9223372036854775807ULL) return 0;
+        *out = (i64)n;
+    }
+    return 1;
+}
 
 struct Var {
     Var   *child[4];
@@ -690,6 +754,11 @@ static Got getvalue(Shell *sh, Arena *a, Value *v)
         }
         return r;
     }
+    if (v->hasnum && !v->str.data) {
+        r.value = fmti64(a, v->num);
+        r.set   = 1;
+        return r;
+    }
     r.value = v->str;
     r.set   = !!v->str.data;
     return r;
@@ -1262,8 +1331,13 @@ static void toarray(Shell *sh, Value *val)
     if (val->str.data) {
         aput(st, val->arr, 0, val->str);
         val->arr->isset = 1;
+    } else if (val->hasnum) {
+        aput(st, val->arr, 0, sclonei64(st, val->num));
+        val->arr->isset = 1;
     }
     val->str    = {};
+    val->hasnum = 0;
+    val->num    = 0;
     val->dyn    = 0;
     val->attrs |= V_ARRAY;
 }
@@ -1278,8 +1352,13 @@ static void toassoc(Shell *sh, Value *val, b32 fresh)
     if (val->str.data) {
         hput(st, val->arr, "0", val->str);
         val->arr->isset = 1;
+    } else if (val->hasnum) {
+        hput(st, val->arr, "0", sclonei64(st, val->num));
+        val->arr->isset = 1;
     }
     val->str    = {};
+    val->hasnum = 0;
+    val->num    = 0;
     val->dyn    = 0;
     val->attrs |= V_ASSOC;
 }
@@ -1420,7 +1499,7 @@ static b32 setvar(Shell *sh, Arena scratch, Str name, Str value, i32 flags = 0)
         // BASH_ALIASES=v defines the alias 0, as bash's assign_aliasvar
         return setelem(sh, scratch, name, 0, "0", value, flags|SV_FORCE);
     }
-    Str old = val->dyn && (flags & SV_APPEND) ? dynvalue(sh, &scratch, val) : val->str;
+    Str old = val->dyn && (flags & SV_APPEND) ? dynvalue(sh, &scratch, val) : valstr(&scratch, val);
     b32 ran = val->attrs & V_INTEGER;
     value = assignedvalue(sh, &scratch, val->attrs, old, value, flags);
     i64 n = 0;
@@ -1488,7 +1567,17 @@ static b32 setvar(Shell *sh, Arena scratch, Str name, Str value, i32 flags = 0)
         val->dyn = 0;
     }
     old = val->str;
-    val->str = sclone(st, value);
+    i64 cnum = 0;
+    if (!val->dyn && !val->arr && !(val->attrs & (V_NAMEREF|V_LOWER|V_UPPER|V_CAPITAL)) &&
+            parsecani64(value, &cnum)) {
+        val->str    = {};
+        val->num    = cnum;
+        val->hasnum = 1;
+    } else {
+        val->str    = sclone(st, value);
+        val->hasnum = 0;
+        val->num    = 0;
+    }
     if ((byte *)old.data >= st->mark) {
         sfreestr(st, old);
     }
@@ -1514,6 +1603,11 @@ static Value *setattrs(Shell *sh, Str name, u32 on, u32 off)
         toassoc(sh, val, fresh);
     } else if ((on & V_ARRAY) && !val->arr && val->dyn!=DYN_PIPESTATUS) {
         toarray(sh, val);
+    }
+    if ((on & V_NAMEREF) && val->hasnum && !val->str.data) {
+        val->str    = sclonei64(st, val->num);
+        val->hasnum = 0;
+        val->num    = 0;
     }
     val->attrs = (val->attrs | on) & ~off;
     if ((on|off) & V_EXPORT) {
@@ -1543,9 +1637,11 @@ static b32 unsetvar(Shell *sh, Str name, b32 force = 0)
         // caller's) stays local, but loses its value
         Value *val = ownvalue(sh, &v->top);
         afree(sh->store, val->arr);
-        val->str   = {};
-        val->arr   = 0;
-        val->dyn   = 0;
+        val->str    = {};
+        val->hasnum = 0;
+        val->num    = 0;
+        val->arr    = 0;
+        val->dyn    = 0;
         // As bash, it keeps only an export it took over from a
         // temporary binding (v=t f, where f has local v)
         b32 tempexport = (val->attrs & V_EXPORT) && val->below &&
@@ -1576,7 +1672,9 @@ static Value *makelocal(Shell *sh, Arena *scratch, Str name, b32 inherit = 0)
     n->attrs = V_LOCAL;
     Value *t = v->top;
     if (t && (sh->shopt[S_LOCALVAR_INHERIT] || inherit)) {
-        n->str   = sclone(st, t->str);
+        n->str    = sclone(st, t->str);
+        n->hasnum = t->hasnum;
+        n->num    = t->num;
         if (t->arr) n->arr = acopy(st, t->arr, 0);
         n->attrs |= t->attrs & ~(V_READONLY|V_TEMP);
     } else if (t) {
@@ -1584,7 +1682,9 @@ static Value *makelocal(Shell *sh, Arena *scratch, Str name, b32 inherit = 0)
         // a temporary binding made for this very call
         n->attrs |= t->attrs & V_EXPORT;
         if ((t->attrs & V_TEMP) && t->depth>=sh->funcdepth) {
-            n->str = sclone(st, t->str);  // or for the declaring builtin
+            n->str    = sclone(st, t->str);  // or for the declaring builtin
+            n->hasnum = t->hasnum;
+            n->num    = t->num;
         }
     }
     jset(st, &v->top, n);
@@ -1899,11 +1999,11 @@ static void collectexports(Shell *sh, Var *v, Arena *a, Slice<Str> *out)
     // A local declared without a value hides nothing from programs: as
     // bash, the binding it shadows is the one they get
     Value *t = v->top;
-    while (t && t->depth && !t->str.data && !t->dyn && !t->arr) t = t->below;
+    while (t && t->depth && !t->str.data && !t->hasnum && !t->dyn && !t->arr) t = t->below;
     b32 cell = t && dyncellular(t->dyn);
     if (cell && !sh->envsnap[t->dyn].data) t = 0;  // never read: none
-    if (t && (t->attrs & V_EXPORT) && (t->str.data || t->dyn) && !(t->attrs & (V_ARRAY|V_ASSOC))) {
-        Str val = cell ? sh->envsnap[t->dyn] : t->dyn ? dynvalue(sh, a, t) : t->str;
+    if (t && (t->attrs & V_EXPORT) && (t->str.data || t->hasnum || t->dyn) && !(t->attrs & (V_ARRAY|V_ASSOC))) {
+        Str val = cell ? sh->envsnap[t->dyn] : t->dyn ? dynvalue(sh, a, t) : valstr(a, t);
         Buf b(a, v->name.len + val.len + 1);
         print(&b, v->name);
         putbyte(&b, '=');

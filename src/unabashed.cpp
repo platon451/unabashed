@@ -368,7 +368,7 @@ static void varchanged(Shell *sh, Str name)
         }
     } else if (name == "IGNOREEOF") {
         Value *v = lookup(sh, name);  // set or not, as bash's var_isset
-        sh->opt[O_IGNOREEOF] = v && (v->str.data || v->arr);
+        sh->opt[O_IGNOREEOF] = v && (v->str.data || v->hasnum || v->arr);
     } else if (name == "PIPESTATUS") {
         sh->pstatdirty = 1;
     } else if (name == "HOSTFILE") {
@@ -388,7 +388,7 @@ static void varchanged(Shell *sh, Str name)
         if (!sh->ingetopts) sh->optchar = 1;
     } else if (name == "POSIXLY_CORRECT") {
         Value *v = lookup(sh, name);
-        b32 on = v && (v->str.data || v->arr);  // as bash's var_isset
+        b32 on = v && (v->str.data || v->hasnum || v->arr);  // as bash's var_isset
         if (on && (v->attrs&V_TEMP) && !sh->posixsaved) {
             // as bash, one level of saving for POSIXLY_CORRECT=y cmd
             for (i32 i = 0; i < countof(posixshopts); i++) {
@@ -421,14 +421,23 @@ static void dynamic(Shell *sh, Str name, i32 dyn, u32 attrs = 0)
     Value *v = setattrs(sh, name, attrs & ~(V_ARRAY|V_ASSOC), 0);
     v->dyn    = dyn;
     v->attrs |= attrs;
-    if (had && dyn==DYN_SECONDS && v->str.data) {
+    if (had && dyn==DYN_SECONDS && (v->str.data || v->hasnum)) {
         i64 n = 0;
-        if (!parsei64(trim(v->str), &n)) n = 0;
+        if (v->hasnum && !v->str.data) {
+            n = v->num;
+            v->str    = sclonei64(sh->store, v->num);
+            v->hasnum = 0;
+            v->num    = 0;
+        } else if (!parsei64(trim(v->str), &n)) {
+            n = 0;
+        }
         v->base = n;
         setdyncell(sh, dyn, v->str);
     } else if (had && dyncellular(dyn)) {
         sfreestr(sh->store, v->str);
-        v->str = {};
+        v->str    = {};
+        v->hasnum = 0;
+        v->num    = 0;
     }
     sh->dynexported |= had && dyncellular(dyn) && (v->attrs & V_EXPORT);
 }
@@ -1301,8 +1310,10 @@ static void promptcommand(Shell *sh)
     AList cmds   = {};
     if (v->attrs & V_ARRAY) {
         cmds = alist(&a, v->arr, 0);
-    } else if (v->str.len) {
-        cmds.vals = &v->str;
+    } else if (v->str.len || v->hasnum) {
+        Str *one = alloc<Str>(&a);
+        *one = valstr(&a, v);
+        cmds.vals = one;
         cmds.n    = 1;
     }
     Str *copies = alloc<Str>(&a, cmds.n);  // the commands may change it

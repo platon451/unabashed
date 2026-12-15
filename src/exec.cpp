@@ -1517,6 +1517,7 @@ static Fdvar *fdvarsave(Shell *sh, Arena *a, Str var, Fdvar *next)
         Value *c = (Value *)salloc(st, sizeof(Value));
         *c = *top;
         c->str   = d ? Str{} : sclone(st, top->str);
+        if (d) { c->hasnum = 0; c->num = 0; }
         c->arr   = top->arr ? acopy(st, top->arr, 0) : 0;
         c->dyn   = 0;
         c->below = top;
@@ -1549,8 +1550,8 @@ static void fdvarsdefer(Shell *sh, Fdvar *f, Arena scratch)
             for (iz i = 0; i < l.n; i++) {
                 setelem(sh, scratch, v->name, l.idx[i], l.keys[i], l.vals[i], SV_NOREF);
             }
-        } else if (c->str.data) {
-            setvar(sh, scratch, v->name, c->str, SV_NOREF);
+        } else if (c->str.data || c->hasnum) {
+            setvar(sh, scratch, v->name, valstr(&scratch, c), SV_NOREF);
         }
     }
 }
@@ -3885,6 +3886,8 @@ static void bindlastarg(Shell *sh, Arena scratch, Str last, Str who = {})
         }
         Str old = v->str;
         v->str    = {};
+        v->hasnum = 0;
+        v->num    = 0;
         v->dyn    = DYN_UNDERSCORE;
         if (v->attrs & V_EXPORT) sh->exportgen++;  // bound while exported
         v->attrs &= ~V_EXPORT;
@@ -3903,8 +3906,10 @@ static void startlastarg(Shell *sh, Arena scratch, Str value, b32 exported)
     Value *v   = var->top ? ownvalue(sh, &var->top) : setattrs(sh, "_", 0, 0);
     if (v->str.data && (byte *)v->str.data>=st->mark) sfreestr(st, v->str);
     if (v->arr) afree(st, v->arr);
-    v->str   = {};
-    v->arr   = 0;
+    v->str    = {};
+    v->hasnum = 0;
+    v->num    = 0;
+    v->arr    = 0;
     v->attrs = exported ? (u32)V_EXPORT : 0;
     v->dyn   = DYN_UNDERSCORE;
     sh->exportgen++;
