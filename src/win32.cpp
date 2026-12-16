@@ -4659,10 +4659,18 @@ static LevelSig plt_levelsig(Os *os)
     return r;
 }
 
+// Most polls have nothing to take. A signal posted after an empty
+// load stays pending for the next poll, as with an empty exchange.
+static u64 takesignals(u64 *bits)
+{
+    if (!__atomic_load_n(bits, __ATOMIC_SEQ_CST)) return 0;
+    return __atomic_exchange_n(bits, (u64)0, __ATOMIC_SEQ_CST);
+}
+
 static u64 plt_sigpending(Os *os)
 {
-    u64 r = __atomic_exchange_n(&os->sigown, (u64)0, __ATOMIC_SEQ_CST);
-    if (os->chan) r |= __atomic_exchange_n(&os->chan->own, (u64)0, __ATOMIC_SEQ_CST);
+    u64 r = takesignals(&os->sigown);
+    if (os->chan) r |= takesignals(&os->chan->own);
     return r;
 }
 
@@ -4671,7 +4679,7 @@ static u64 plt_sigpending(Os *os)
 // unseen rule in os_spawn).
 static u64 plt_siggroup(Os *os)
 {
-    u64 r = __atomic_exchange_n(&os->siggrp, (u64)0, __ATOMIC_SEQ_CST);
+    u64 r = takesignals(&os->siggrp);
     os->nctrlseen  = __atomic_load_n(&os->nctrl, __ATOMIC_SEQ_CST);
     os->nbreakseen = __atomic_load_n(&os->nbreak, __ATOMIC_SEQ_CST);
     return r;
