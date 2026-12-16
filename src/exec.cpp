@@ -5149,7 +5149,8 @@ static void runprogram1(Shell *sh, Node *n, Simple *c, Temps *tb, Arena scratch)
     Assign    *as      = c->as;
     iz         nassign = c->nassign;
     Spawnto   *direct  = c->direct;
-    Slice<Str> env = makeenv(sh, a);
+    Slice<Str> env  = makeenv(sh, a);
+    iz         base = env.len;  // sorted by exportless
     for (iz i = 0; i < nassign; i++) {
         Str tname = tempname(sh, as[i].name);  // what a nameref names
         Value *cur = rawlookup(sh, tname);
@@ -5157,9 +5158,18 @@ static void runprogram1(Shell *sh, Node *n, Simple *c, Temps *tb, Arena scratch)
         if (tempignored(cur)) continue;
         Str entry = concat3(a, tname, "=", as[i].bound);
         b32 replaced = 0;
-        for (iz k = 0; k < env.len; k++) {
-            Cut kv = cut(env[k], '=');
-            if (kv.head == tname) {
+        iz lo = 0, hi = base;
+        while (lo < hi) {
+            iz mid = lo + (hi - lo) / 2;
+            if (exportless(&env[mid], &entry)) lo = mid + 1;
+            else                               hi = mid;
+        }
+        for (iz k = lo; k < base && !exportless(&entry, &env[k]); k++) {
+            env[k]   = entry;
+            replaced = 1;
+        }
+        for (iz k = base; !replaced && k < env.len; k++) {
+            if (cut(env[k], '=').head == tname) {
                 env[k]   = entry;
                 replaced = 1;
             }

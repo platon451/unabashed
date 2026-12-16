@@ -864,9 +864,11 @@ static Str envname(Str s)
 // by name, case-insensitively by upper case.
 static b32 winenvless(Str *a, Str *b)
 {
-    Str x = envname(*a);
-    Str y = envname(*b);
+    Str x = *a, y = *b;
     for (iz i = 0; i<x.len && i<y.len; i++) {
+        // A leading '=' is part of a drive name. A later one ends the
+        // key: equal names keep their order regardless of the values.
+        if (i && (x[i]=='=' || y[i]=='=')) return x[i]=='=' && y[i]!='=';
         i32 c = x[i]>='a' && x[i]<='z' ? x[i]-32 : x[i];
         i32 d = y[i]>='a' && y[i]<='z' ? y[i]-32 : y[i];
         if (c != d) return c < d;
