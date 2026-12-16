@@ -657,6 +657,7 @@ struct Os {
     Helper    *idle;
     i32        nhelpers;
     Hent      *htab[64];
+    uz         disks[64];  // disk handles need no Wobj; invalidated on close
     Hent      *freehent;
     Wobj      *freeobj;
     Lend      *lends;
@@ -988,12 +989,27 @@ static void maybefree(Os *os, Wobj *w)
     os->freeobj = w;
 }
 
+// Remember only disk handles. A collision just costs another query.
+static uz *diskslot(Os *os, uz h)
+{
+    return os->disks + ((h>>2) & (countof(os->disks) - 1));
+}
+
+static i32 filetype(Os *os, uz h)
+{
+    uz *slot = diskslot(os, h);
+    if (h && *slot==h) return FILE_TYPE_DISK;
+    i32 type = GetFileType(h);
+    if (type==FILE_TYPE_DISK) *slot = h;
+    return type;
+}
+
 // What kind of object a handle refers to: 0 for files, which never
 // block and need no state.
-static i32 classify(uz h)
+static i32 classify(Os *os, uz h)
 {
     i32 mode = 0;
-    switch (GetFileType(h)) {
+    switch (filetype(os, h)) {
     case FILE_TYPE_PIPE:
         return K_PIPE;
     case FILE_TYPE_CHAR:
@@ -1004,21 +1020,26 @@ static i32 classify(uz h)
 }
 
 // Register a new handle that is not a duplicate of a registered one.
-static Wobj *track(Os *os, uz h)
+static Wobj *trackkind(Os *os, uz h, i32 kind)
 {
-    i32 kind = h==INVALID_HANDLE_VALUE ? 0 : classify(h);
     if (!kind) return 0;
     Wobj *w = newobj(os, kind);
     reg(os, h, w);
     return w;
 }
 
+static Wobj *track(Os *os, uz h)
+{
+    i32 kind = h==INVALID_HANDLE_VALUE ? 0 : classify(os, h);
+    return trackkind(os, h, kind);
+}
+
 // How a handle is open: OF_READ, OF_WRITE, or 0 if unknown. A console's
 // input only reads and its output only writes, as in busybox-w32 (Git
 // Bash's console takes both ways); anything else as its access says.
-static i32 handleaccess(Os *os, uz h)
+static i32 handleaccesskind(Os *os, uz h, i32 kind)
 {
-    switch (classify(h)) {
+    switch (kind) {
     case K_CONIN:  return OF_READ;
     case K_CONOUT: return OF_WRITE;
     }
@@ -1030,6 +1051,11 @@ static i32 handleaccess(Os *os, uz h)
     enum { FILE_READ_DATA = 1, FILE_WRITE_DATA = 2, FILE_APPEND_DATA = 4 };
     i32 r = access&FILE_READ_DATA ? OF_READ : 0;
     return r | (access&(FILE_WRITE_DATA|FILE_APPEND_DATA) ? OF_WRITE : 0);
+}
+
+static i32 handleaccess(Os *os, uz h)
+{
+    return handleaccesskind(os, h, classify(os, h));
 }
 
 static void reserveahead(Os *os, Wobj *w, iz extra)
@@ -2907,7 +2933,7 @@ static b32 plt_write(Os *os, Handle h, u8 *buf, iz len)
         os->werrh = 0;
         return 0;
     }
-    if (!w && (os->wlen ? h==os->wpend : GetFileType(h)==FILE_TYPE_DISK)) {
+    if (!w && (os->wlen ? h==os->wpend : filetype(os, h)==FILE_TYPE_DISK)) {
         iz room = countof(os->wbuf) - os->wlen;
         if (len > room) {
             flushw(os);
@@ -2951,7 +2977,7 @@ static b32 plt_write(Os *os, Handle h, u8 *buf, iz len)
     }
     // Only a character device can be a console: asking a file costs a
     // GetConsoleMode, a third of a write
-    if (w ? w->kind!=K_CONOUT : GetFileType(h)!=FILE_TYPE_CHAR || !GetConsoleMode(h, &mode)) {
+    if (w ? w->kind!=K_CONOUT : filetype(os, h)!=FILE_TYPE_CHAR || !GetConsoleMode(h, &mode)) {
         return writeall(h, buf, len);
     }
 
@@ -2995,7 +3021,9 @@ static iz plt_read(Os *os, Handle h, u8 *buf, iz len)
     if (h == BADHANDLE) return -1;  // no handle (see plt_dup)
     Wobj *w = lookup(os, h);
     i32   mode = 0;
-    if (!w && GetConsoleMode(h, &mode)) w = track(os, h);
+    if (!w && filetype(os, h)==FILE_TYPE_CHAR && GetConsoleMode(h, &mode)) {
+        w = track(os, h);
+    }
     if (!w || w->kind==K_CONOUT || w->kind==K_CHAR) {
         return rawread(h, buf, len);
     }
@@ -3274,6 +3302,8 @@ static Opened plt_open(Os *os, Arena scratch, Str path, i32 flags, i32 mode)
 static i32 plt_close(Os *os, Handle h)
 {
     flushw(os);
+    uz *slot = diskslot(os, h);
+    if (*slot==h) *slot = 0;
     if (h == BADHANDLE) return 0;
     i32 err = h==os->werrh ? E_IO : 0;
     if (err) os->werrh = 0;  // the handle value may come back
@@ -3432,7 +3462,7 @@ static i64 plt_seek(Os *os, Handle h, i64 off, i32 whence)
 {
     flushw(os);
     i64 pos = 0;
-    if (lookup(os, h) || GetFileType(h)!=FILE_TYPE_DISK) {
+    if (lookup(os, h) || filetype(os, h)!=FILE_TYPE_DISK) {
         return -1;
     }
     return SetFilePointerEx(h, off, &pos, whence) ? pos : -1;

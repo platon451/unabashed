@@ -255,21 +255,26 @@ extern "C" void mainCRTStartup()
     // into every child even when redirected away. A value given twice
     // (stdout and stderr one pipe, as MSDN's sample passes them) is
     // duplicated for the second descriptor, which closes on its own.
-    uz given[3] = {};
+    uz  given[3] = {};
+    i32 gkind[3] = {};
     for (i32 i = 0; i < 3; i++) {
         uz h = GetStdHandle(-10 - i);
         h = h ? h : BADHANDLE;
         given[i] = h;
-        b32 seen = 0;
-        for (i32 j = 0; j < i; j++) seen |= h==given[j];
-        if (h!=BADHANDLE && seen) {
-            h = plt_dup(&os, h);
+        i32 seen = -1;
+        for (i32 j = 0; j < i; j++) if (h == given[j]) seen = j;
+        i32 kind = 0;
+        if (h!=BADHANDLE && seen>=0) {
+            h    = plt_dup(&os, h);
+            kind = gkind[seen];
         } else if (h != BADHANDLE) {
             SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
-            track(&os, h);
+            kind = classify(&os, h);
+            trackkind(&os, h, kind);
         }
+        gkind[i]         = kind;
         info.std[i]      = h;
-        info.stdflags[i] = h==BADHANDLE ? 0 : handleaccess(&os, h);
+        info.stdflags[i] = h==BADHANDLE ? 0 : handleaccesskind(&os, h, kind);
     }
     // Descriptors above 2 from a CRT parent (busybox, ourselves) in the
     // lpReserved2 blob, at this image's width: real handles of a known
@@ -289,17 +294,19 @@ extern "C" void mainCRTStartup()
         }
         b32 seen = h==given[0] || h==given[1] || h==given[2];
         for (iz i = 0; i < in.len; i++) seen |= h == in[i].h;
+        i32 kind = -1;
         if (seen) {
             h = plt_dup(&os, h);
             if (h == BADHANDLE) continue;
         } else {
             SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
-            track(&os, h);
+            kind = classify(&os, h);
+            trackkind(&os, h, kind);
         }
         InheritFd e = {};
         e.fd    = fd;
         e.h     = h;
-        e.flags = handleaccess(&os, h);
+        e.flags = kind>=0 ? handleaccesskind(&os, h, kind) : handleaccess(&os, h);
         e.flags = e.flags ? e.flags : OF_READ|OF_WRITE;
         in = push(&a, in, e);
     }
