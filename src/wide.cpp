@@ -32,10 +32,15 @@ static iz utf16encode(c16 *s, i32 c)
 static Str16 towide(Arena *a, Str s)
 {
     Str16 r = {};
-    r.data = alloc<c16>(a, s.len+1);  // never more units than bytes
+    r.data = allocraw<c16>(a, s.len+1);  // never more units than bytes
     for (iz i = 0; i < s.len;) {
-        r.len += utf16encode(r.data+r.len, utf8decode(s, &i));
+        if (s[i] < 0x80) {
+            r.data[r.len++] = s[i++];
+        } else {
+            r.len += utf16encode(r.data+r.len, utf8decode(s, &i));
+        }
     }
+    r.data[r.len] = 0;
     return r;
 }
 
@@ -50,6 +55,10 @@ static Str fromwide(Arena *a, c16 *s, iz len)
     r.data = allocbytes(a, 3*len);  // worst case
     for (iz i = 0; i < len; i++) {
         i32 c = s[i];
+        if (c < 0x80) {
+            r.data[r.len++] = (u8)c;
+            continue;
+        }
         if (c>=0xd800 && c<=0xdbff && i+1<len && s[i+1]>=0xdc00 && s[i+1]<=0xdfff) {
             c = 0x10000 + ((c - 0xd800)<<10) + (s[++i] - 0xdc00);
         }
