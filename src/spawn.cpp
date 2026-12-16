@@ -37,10 +37,21 @@ struct SniffEntry {
     Sniff       s;
 };
 
+// One bounded snapshot of the last converted child environment. Like
+// file sniffs it belongs to the process, never to a subshell's store.
+struct ChildEnv {
+    Arena space;
+    Slice<Str> input, output;
+    Str cwd;
+    i64 bashpid;
+    b32 native;
+};
+
 struct SniffCache {
     Arena       a;
     byte       *base;
     SniffEntry *root;
+    ChildEnv    env;
 };
 
 enum : iz {
@@ -50,8 +61,9 @@ enum : iz {
 
 static SniffCache *newsniffcache(Arena *perm)
 {
-    // at most a sixteenth of what perm has left (small fuzz arenas), by
-    // its reservation: its end is only what is committed so far
+    // At most a sixteenth of the remaining reservation for sniffs,
+    // plus a quarter of that for converted environments. The arena's
+    // end is only what is committed so far.
     byte       *lim = perm->mem ? perm->mem->limit : perm->end;
     iz          len = (lim - perm->beg) / 16;
     SniffCache *c   = alloc<SniffCache>(perm);
@@ -59,6 +71,8 @@ static SniffCache *newsniffcache(Arena *perm)
     c->base  = (byte *)allocbytes(perm, len);
     c->a.beg = c->base;
     c->a.end = c->base + len;
+    c->env.space.beg = (byte *)allocbytes(perm, len/4);
+    c->env.space.end = c->env.space.beg + len/4;
     return c;
 }
 
@@ -452,17 +466,26 @@ static Str envvalue(Slice<Str> env, Str name)  // ignoring case, or null
 static Slice<Str> envexes(Shell *sh, Arena *a, Slice<Str> env)
 {
     static Str paths[] = {"HOME", "SHELL", "TMPDIR", "TMP", "TEMP"};
+    // TEMP and TMP commonly name the same directory. Reuse the last
+    // probe only within this child, never across commands.
+    Str last = {};
+    b32 exe = 0;
     for (iz i = 0; i < env.len; i++) {
         Cut n = cut(env[i], '=');
         if (!n.ok || !n.tail.len) continue;
         for (iz k = 0; k < countof(paths); k++) {
             if (n.head != paths[k]) continue;
-            Arena t = *a;
-            Str   p = slashify(&t, n.tail, '/');
-            if (!hasdrive(p) || os_stat(sh->os, t, p, 1|ST_OWN).err!=E_NOENT) break;
-            Str path = concat(&t, p, ".exe");
-            Stat x = os_stat(sh->os, t, path, 1|ST_OWN);
-            if (!x.err && x.type==FT_FILE) env[i] = concat(a, env[i], ".exe");
+            if (n.tail != last) {
+                last = n.tail;
+                exe = 0;
+                Arena t = *a;
+                Str   p = slashify(&t, n.tail, '/');
+                if (!hasdrive(p) || os_stat(sh->os, t, p, 1|ST_OWN|ST_NOEXEC).err!=E_NOENT) break;
+                Str path = concat(&t, p, ".exe");
+                Stat x = os_stat(sh->os, t, path, 1|ST_OWN|ST_NOEXEC);
+                exe = !x.err && x.type==FT_FILE;
+            }
+            if (exe) env[i] = concat(a, env[i], ".exe");
             break;
         }
     }
@@ -473,11 +496,10 @@ static Slice<Str> envexes(Shell *sh, Arena *a, Slice<Str> env)
 // msys shell: the variables its runtime converts at startup (environ.cc
 // conv_envvars) in Windows form, so that it imports them back as they
 // were, and everything else as is.
-static Slice<Str> msyschildenv(Shell *sh, Arena *a, Slice<Str> env)
+static Slice<Str> convertmsys(Shell *sh, Arena *a, Slice<Str> env)
 {
     static Str lists[] = {"PATH", "ORIGINAL_PATH", "LD_LIBRARY_PATH"};
     static Str paths[] = {"HOME", "SHELL", "TMPDIR", "TMP", "TEMP"};
-    if (sh->pathmode != PM_MSYS) return env;
     PathCtx    c = pathctx(sh, a, {});
     Slice<Str> r = {};
     for (iz i = 0; i < env.len; i++) {
@@ -497,16 +519,15 @@ static Slice<Str> msyschildenv(Shell *sh, Arena *a, Slice<Str> env)
         }
         r = push(a, r, e);
     }
-    return envexes(sh, a, r);
+    return r;
 }
 
 // The environment for a native program started by an msys shell:
 // msysenv's conversions, the drives' directories (=X:) as they are,
 // and SYSTEMROOT and WINDIR when missing, as the MSYS2 runtime adds
 // them (recorded: MSYSTEM is not added).
-static Slice<Str> nativechildenv(Shell *sh, Arena *a, Slice<Str> env)
+static Slice<Str> convertnative(Shell *sh, Arena *a, Slice<Str> env)
 {
-    if (sh->pathmode != PM_MSYS) return env;
     Slice<Str> rest   = {};
     Slice<Str> drives = {};
     for (iz i = 0; i < env.len; i++) {
@@ -517,7 +538,7 @@ static Slice<Str> nativechildenv(Shell *sh, Arena *a, Slice<Str> env)
         }
     }
     PathCtx    c = pathctx(sh, a, {});
-    Slice<Str> r = envexes(sh, a, msysenv(&c, a, rest));
+    Slice<Str> r = msysenv(&c, a, rest);
     for (iz i = 0; i < drives.len; i++) r = push(a, r, drives[i]);
     Str windir = sh->paths->windir;
     if (windir.len) {
@@ -526,6 +547,55 @@ static Slice<Str> nativechildenv(Shell *sh, Arena *a, Slice<Str> env)
         if (!envvalue(r, "WINDIR").data)     r = push(a, r, concat(a, "WINDIR=", windir));
     }
     return r;
+}
+
+static Slice<Str> copyenv(Arena *a, Slice<Str> env)
+{
+    Str *v = alloc<Str>(a, env.len);
+    for (iz i = 0; i < env.len; i++) v[i] = clone(a, env[i]);
+    return {v, env.len, env.len};
+}
+
+// Compare the actual exports, including _=, temporary assignments and
+// functions. A generation alone can repeat after subshell rollback. The
+// mount table is fixed for the lifetime of this shell's sniff cache.
+static Slice<Str> childenv(Shell *sh, Arena *a, Slice<Str> env, b32 native)
+{
+    if (sh->pathmode != PM_MSYS) return env;
+    ChildEnv *c = sh->sniffs ? &sh->sniffs->env : 0;
+    if (c && c->input.data && c->native==native && c->bashpid==sh->bashpid &&
+        c->cwd==sh->cwd && c->input.len==env.len) {
+        iz i = 0;
+        while (i<env.len && env[i]==c->input[i]) i++;
+        // A concurrent stage can replace the cache before this child
+        // starts. Give the caller its own copy and re-probe .exe names.
+        if (i==env.len) return envexes(sh, a, copyenv(a, c->output));
+    }
+    Slice<Str> out = native ? convertnative(sh, a, env) : convertmsys(sh, a, env);
+    if (c) {
+        Arena t = c->space;
+        iz need = sh->cwd.len + (env.len+out.len)*(iz)sizeof(Str) + 2*(iz)sizeof(Str);
+        for (iz i = 0; i < env.len; i++) need += env[i].len;
+        for (iz i = 0; i < out.len; i++) need += out[i].len;
+        if (need < t.end-t.beg) {
+            c->input = copyenv(&t, env);
+            c->output = copyenv(&t, out);
+            c->cwd = clone(&t, sh->cwd);
+            c->bashpid = sh->bashpid;
+            c->native = native;
+        }
+    }
+    return envexes(sh, a, out);
+}
+
+static Slice<Str> msyschildenv(Shell *sh, Arena *a, Slice<Str> env)
+{
+    return childenv(sh, a, env, 0);
+}
+
+static Slice<Str> nativechildenv(Shell *sh, Arena *a, Slice<Str> env)
+{
+    return childenv(sh, a, env, 1);
 }
 
 
