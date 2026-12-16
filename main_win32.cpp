@@ -175,7 +175,6 @@ extern "C" void mainCRTStartup()
     info.reserve = (iz)1 << 34;
 
     dynamics(&os);
-    if (os.lateattach) setupjobs(&os);
     os.perm     = newarena(&os, (iz)1<<24);
     os.wake     = CreateEventW(0, 0, 0, 0);
     os.donetail = &os.done;

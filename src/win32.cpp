@@ -681,6 +681,7 @@ struct Os {
     i32        recentlock; // atomic: guards recent
     b32        lateattach; // Windows 8: attach after CreateProcess
     b32        xp;         // Windows XP: 32767-character environments
+    b32        spawnready; // console and job setup done for the first child
     b32        noconsole;  // children get CREATE_NO_WINDOW
     i64        freq;       // QueryPerformanceCounter ticks per second
     i64        youngticks; // 100 ms: programs judged at a Ctrl-C
@@ -4284,6 +4285,14 @@ static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
         r = libstartproc(os, scratch, s, app, line, wenv, cwd);
         return r;  // the same object every return names
     }
+    // A builtin-only shell needs neither the console query nor the
+    // job completion port. Do both once, before creating any children.
+    if (!os->spawnready) {
+        i32 conpid = 0;
+        os->noconsole = !GetConsoleProcessList(&conpid, 1);
+        if (os->lateattach) setupjobs(os);
+        os->spawnready = 1;
+    }
 
     // Inheritable duplicates of the child's descriptors, closed right
     // after creation: 0-2 as the standard handles, and with crtslot the
@@ -5171,8 +5180,6 @@ static void dynamics(Os *os)
     }
     os->queryproc = (NtQueryInformationProcessFn)dynamic(u"ntdll.dll", "NtQueryInformationProcess");
     os->xp = !dynamic(u"kernel32.dll", "GetTickCount64");  // Vista
-    i32 conpid = 0;
-    os->noconsole = !GetConsoleProcessList(&conpid, 1);
     i64 freq = 0;
     QueryPerformanceFrequency(&freq);
     os->freq       = freq;
