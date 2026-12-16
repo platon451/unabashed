@@ -708,6 +708,12 @@ struct Os {
     u32        wtick;      // GetTickCount when the buffer began
     uz         werrh;      // a flush to this handle failed
     u8         wbuf[1<<14];
+    // One private, read-only disk file. The OS position is at rend,
+    // the logical position at rend-(rlen-roff). See plt_seek.
+    uz         rfile;
+    i64        rend;
+    i32        roff, rlen;
+    u8         rbuf[1<<14];
     i64        kidutime;   // reaped programs' CPU time (reapcpu), 100 ns
     i64        kidstime;
 
@@ -763,6 +769,18 @@ static b32 writeall(uz h, u8 *buf, iz len)
 }
 
 
+// Restore the file offset before another operation can observe it.
+// A duplicate or an inherited handle would share the kernel position.
+static void syncread(Os *os)
+{
+    if (os->roff < os->rlen) {
+        if (!SetFilePointerEx(os->rfile, os->roff-os->rlen, &os->rend, 1)) {
+            os->rfile = 0;
+        }
+    }
+    os->roff = os->rlen = 0;
+}
+
 // Write out the coalesced output. A failure shows at the handle's next
 // write. Every platform call but os_write to that same file does this
 // first, so whatever can observe the file (a program, a stat, another
@@ -770,6 +788,7 @@ static b32 writeall(uz h, u8 *buf, iz len)
 // do exits.
 static void flushw(Os *os)
 {
+    if (os->rlen) syncread(os);
     if (!os->wlen) return;
     if (!writeall(os->wpend, os->wbuf, os->wlen)) os->werrh = os->wpend;
     os->wlen = 0;
@@ -2922,6 +2941,7 @@ static void plt_decommit(Os *, byte *p, iz len)
 
 static b32 plt_write(Os *os, Handle h, u8 *buf, iz len)
 {
+    if (os->rlen) syncread(os);
     if (h == BADHANDLE) return 0;  // no handle (see plt_dup)
     Wobj *w    = lookup(os, h);
     i32   mode = 0;
@@ -3017,7 +3037,23 @@ static iz rawread(uz h, u8 *buf, iz len)
 // file, as with ReadFile, and Ctrl-C ends the read (-1).
 static iz plt_read(Os *os, Handle h, u8 *buf, iz len)
 {
+    if (os->rfile && h==os->rfile && os->rend>=0 && len>0 && len<=countof(os->rbuf)) {
+        if (os->wlen) flushw(os);
+        if (os->roff == os->rlen) {
+            os->roff = os->rlen = 0;
+            iz n = rawread(h, os->rbuf, countof(os->rbuf));
+            if (n<=0) return n;
+            os->rend += n;
+            os->rlen = (i32)n;
+        }
+        iz n = os->rlen - os->roff;
+        if (n > len) n = len;
+        copybytes(buf, os->rbuf+os->roff, n);
+        os->roff += (i32)n;
+        return n;
+    }
     flushw(os);
+    if (h==os->rfile) os->rend = -1;
     if (h == BADHANDLE) return -1;  // no handle (see plt_dup)
     Wobj *w = lookup(os, h);
     i32   mode = 0;
@@ -3291,6 +3327,12 @@ static Opened plt_open(Os *os, Arena scratch, Str path, i32 flags, i32 mode)
         }
     }
     track(os, h);
+    // Only read ahead after a seek has established a disk position.
+    // Inherited handles and the host's handles must stay exact.
+    if (!LIBMODE && (flags & OF_READ) && !(flags & OF_WRITE)) {
+        os->rfile = h;
+        os->rend = -1;
+    }
     r.h = h;
     return r;
 }
@@ -3304,6 +3346,7 @@ static i32 plt_close(Os *os, Handle h)
     flushw(os);
     uz *slot = diskslot(os, h);
     if (*slot==h) *slot = 0;
+    if (h==os->rfile) os->rfile = 0;
     if (h == BADHANDLE) return 0;
     i32 err = h==os->werrh ? E_IO : 0;
     if (err) os->werrh = 0;  // the handle value may come back
@@ -3319,6 +3362,7 @@ static i32 plt_close(Os *os, Handle h)
 static Handle plt_dup(Os *os, Handle h)
 {
     flushw(os);
+    if (h==os->rfile) os->rfile = 0;
     // BADHANDLE, which a File gets when the shell could not open one
     // for it, is also the pseudo-handle for this process, which
     // DuplicateHandle would gladly duplicate
@@ -3460,12 +3504,20 @@ static NamedPipe plt_namedpipe(Os *os, Arena *a, Str name, i32 how)
 
 static i64 plt_seek(Os *os, Handle h, i64 off, i32 whence)
 {
+    // read seeks back over the unused tail of each block. Move only
+    // the cursor while the target is still in the window.
+    if (os->rlen && h==os->rfile && whence==1 && off>=-os->roff && off<=os->rlen-os->roff) {
+        os->roff += (i32)off;
+        return os->rend - (os->rlen-os->roff);
+    }
     flushw(os);
     i64 pos = 0;
     if (lookup(os, h) || filetype(os, h)!=FILE_TYPE_DISK) {
         return -1;
     }
-    return SetFilePointerEx(h, off, &pos, whence) ? pos : -1;
+    if (!SetFilePointerEx(h, off, &pos, whence)) return -1;
+    if (h==os->rfile) os->rend = whence==1 ? pos : -1;
+    return pos;
 }
 
 static Stat fromattrs(u32 attr, Filetime mtime, Filetime atime, i64 size)
@@ -4167,6 +4219,9 @@ static Spawned libstartproc(Os *os, Arena scratch, Spawn *s, Str16 app,
 
 static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
 {
+    for (iz i = 0; os->rfile && i<s->nfds; i++) {
+        if (s->fds[i].h==os->rfile) os->rfile = 0;
+    }
     Spawned r = {};
     r.proc = BADHANDLE;
 

@@ -3560,7 +3560,7 @@ static i32 b_read(Shell *sh, Str *args, iz nargs, Arena scratch)
     // (os_peek), exactly through it. Otherwise a byte at a time.
     b32 peekable = in && in->kind==F_OS && (in->flags & OF_READ) && !edit;
     b32 seekable = 0;
-    if (peekable && os_peek(sh->os, in->h, 0, 0)<0) {
+    if (peekable && (in->seek==2 || os_peek(sh->os, in->h, 0, 0)<0)) {
         peekable = 0;
         seekable = fileseekable(sh, in);
     }
