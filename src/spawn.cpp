@@ -65,17 +65,32 @@ static SniffCache *newsniffcache(Arena *perm)
 struct SniffFile {
     Os    *os;
     Handle h;
+    u8    *buf;
+    i64    base;
+    iz     len;
 };
+
+// PE headers and imports are read a few bytes at a time, often from
+// the same page. Keep one window for the lifetime of this open file.
+enum { SNIFFWINDOW = 4096 };
 
 static iz sniffread(void *ctx, i64 off, u8 *buf, iz len)
 {
     SniffFile *f = (SniffFile *)ctx;
-    if (os_seek(f->os, f->h, off, 0) != off) return 0;
     iz n = 0;
     while (n < len) {
-        iz got = os_read(f->os, f->h, buf+n, len-n);
-        if (got <= 0) break;
-        n += got;
+        i64 pos = off + n;
+        if (pos<f->base || pos>=f->base+f->len) {
+            if (os_seek(f->os, f->h, pos, 0) != pos) break;
+            f->base = pos;
+            f->len = os_read(f->os, f->h, f->buf, SNIFFWINDOW);
+            if (f->len <= 0) break;
+        }
+        iz start = (iz)(pos - f->base);
+        iz take = f->len - start;
+        if (take > len-n) take = len-n;
+        copybytes(buf+n, f->buf+start, take);
+        n += take;
     }
     return n;
 }
@@ -88,7 +103,7 @@ static Str missingdll(Shell *sh, Arena *a, Str native, Slice<Str> env)
 {
     Opened o = os_open(sh->os, *a, native, OF_READ|OF_OWN, 0);
     if (o.err) return {};
-    SniffFile f = {sh->os, o.h};
+    SniffFile f = {sh->os, o.h, allocbytes(a, SNIFFWINDOW), 0, 0};
     PeInfo pe = pesniff(sniffread, &f, *a, a);
     os_close(sh->os, o.h);
 
@@ -171,7 +186,7 @@ static Sniff sniff(Shell *sh, Arena *a, Str native, Stat st)
     Opened o = os_open(sh->os, scratch, native, OF_READ|OF_OWN, 0);
     if (o.err) return s;  // not remembered: perhaps locked for now
     u8 head[SNIFFHEAD];
-    SniffFile f = {sh->os, o.h};
+    SniffFile f = {sh->os, o.h, allocbytes(&scratch, SNIFFWINDOW), 0, 0};
     iz n = sniffread(&f, 0, head, countof(head));
     Str h = {head, n};
     if (startswith(h, "#!")) {
