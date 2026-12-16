@@ -2675,11 +2675,11 @@ static b32 hashremove(Shell *sh, Str name)
 
 // The path a command name runs: remembered, or found on PATH and then
 // remembered when enter is set.
-static Str commandpath(Shell *sh, Arena *a, Str name, b32 enter)
+static Str commandpath(Shell *sh, Arena *a, Str name, b32 enter, Located *hit = 0)
 {
     HashCmd *h = hashfind(sh, name);
     if (h && sh->shopt[S_CHECKHASH]) {
-        Stat st = pathstat(sh, *a, h->path, 1|W_COMMAND);
+        Stat st = pathstat(sh, *a, h->path, 1|W_COMMAND, hit, a);
         if (!canexec(sh, st)) {
             hashremove(sh, name);
             h = 0;
@@ -2689,7 +2689,7 @@ static Str commandpath(Shell *sh, Arena *a, Str name, b32 enter)
         hashhit(sh, h);
         return h->path;
     }
-    Str path = pathlookup(sh, a, name);
+    Str path = pathlookup(sh, a, name, 0, hit);
     if (path.data && enter) {
         hashenter(sh, name, path, 1);
     }
@@ -2763,7 +2763,7 @@ static Stat dirstat(Shell *sh)
 // through the mount table, answer for the virtual files themselves and
 // decide a file's execute bits (winmode). In msys mode, as Cygwin's
 // stat, "foo" finds "foo.exe".
-static Stat pathstat(Shell *sh, Arena a, Str path, b32 follow)
+static Stat pathstat(Shell *sh, Arena a, Str path, b32 follow, Located *hit, Arena *keep)
 {
     skipmsg(&a, path);  // compstat builds it as it calls
     if (sh->pathmode == PM_POSIX) {
@@ -2788,7 +2788,16 @@ static Stat pathstat(Shell *sh, Arena a, Str path, b32 follow)
                 native = exe;
             }
         }
+        Stat raw = s;
         if (!s.err && !(follow & ST_NOEXEC)) s.mode = winmode(sh, a, native, s);
+        // Keep only the winning candidate. A library host can steer
+        // each access independently, so it still gets both lookups.
+        if (!LIBMODE && hit && canexec(sh, s)) {
+            *keep = a;
+            hit->native = native;
+            hit->ext = native.len!=r.native.len ? Str(".exe") : Str{};
+            hit->st = raw;
+        }
         return s;
     }
     case PK_NULL:
@@ -3105,7 +3114,7 @@ static void undotemps(Shell *sh, Str *argv)
 }
 
 static i32 runprogram(Shell *sh, Arena a, Str path, Str *argv, iz argc,
-                      Slice<Str> env)
+                      Slice<Str> env, Located *hit)
 {
     Sched *s = sh->sched;
     Fdtab *t = sh->fds;
@@ -3115,7 +3124,7 @@ static i32 runprogram(Shell *sh, Arena a, Str path, Str *argv, iz argc,
     Bridges br = {};
     if (sh->win32) {
         // What starts, and how: decided here, before descriptors move
-        tg = wintarget(sh, &a, path, argv, argc, env);
+        tg = wintarget(sh, &a, path, argv, argc, env, hit);
         if (!tg.err && !tg.self && sh->spawnto && needsbridge(sh, argv, argc)) {
             // A direct pipeline stage's descriptors are not the
             // shell's to bridge: it runs as a stage of shell code
@@ -3687,14 +3696,16 @@ static PfZone *shellzone(Shell *sh, Arena *a)
 }
 
 static void startlastarg(Shell *, Arena, Str, b32);
+static Slice<Str> envlastarg(Arena *, Slice<Str>, Str);
 
 // Execute an external command, by path or by searching PATH, unless
 // the caller has already found it. A script the shell runs itself has
 // that path as its $0, as bash's execve fallback, unless the caller
 // named it (exec -a).
 static i32 runexternal(Shell *sh, Arena a, Str *argv, iz argc, Slice<Str> env,
-                       Str found = {}, b32 named = 0)
+                       Str found = {}, b32 named = 0, b32 setlast = 1)
 {
+    Located hit = {};
     Spawnto *direct = sh->spawnto;  // for runprogram only
     sh->spawnto = 0;
     Str name = argv[0];
@@ -3710,7 +3721,7 @@ static i32 runexternal(Shell *sh, Arena a, Str *argv, iz argc, Slice<Str> env,
     } else if (slash) {
         path = name;
     } else {
-        path = commandpath(sh, &a, name, 1);
+        path = commandpath(sh, &a, name, 1, &hit);
         Func *handler = path.data ? 0 : findfunc(sh, "command_not_found_handle");
         if constexpr (LIBMODE) {
             if (handler && !sh->inhandler && direct) {
@@ -3753,8 +3764,9 @@ static i32 runexternal(Shell *sh, Arena a, Str *argv, iz argc, Slice<Str> env,
             return 127;
         }
     }
+    if (setlast && !LIBMODE) env = envlastarg(&a, env, path);
     sh->spawnto = direct;
-    i32 st = runprogram(sh, a, path, argv, argc, env);
+    i32 st = runprogram(sh, a, path, argv, argc, env, &hit);
     sh->spawnto = 0;
     if (st >= 0) return st;
     i32 err = -st;
@@ -4604,9 +4616,8 @@ static b32 bindintemps(Shell *sh, Slice<Str> argv)
 
 // As bash, a program finds its own path in $_, run directly or by
 // command (not by exec).
-static Slice<Str> envlastarg(Shell *sh, Arena *a, Slice<Str> env, Str name)
+static Slice<Str> envlastarg(Arena *a, Slice<Str> env, Str path)
 {
-    Str path = find(name, "/")>=0 ? name : pathlookup(sh, a, name);
     if (path.len) {
         Str entry = concat(a, "_=", path);
         for (iz k = 0; k < env.len; k++) {
@@ -5181,7 +5192,9 @@ static void runprogram1(Shell *sh, Node *n, Simple *c, Temps *tb, Arena scratch)
     // command_not_found_handle sees them all
     Str *names   = tb ? tb->names : 0;
     iz   npushed = tb ? tb->n : 0;
-    env = envlastarg(sh, a, env, name);
+    if constexpr (LIBMODE) {
+        env = envlastarg(a, env, find(name, "/")>=0 ? name : pathlookup(sh, a, name));
+    }
     sh->childsig = 0;
     sh->spawnto = direct;
     sh->attail  = n==sh->tailnode && sh->taillevel==sh->subshell+1;

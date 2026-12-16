@@ -3143,7 +3143,15 @@ static Str fullpathname(Shell *sh, Arena *a, Str path)
     return joinpath(a, sh->wd, path);
 }
 
-static Stat pathstat(Shell *, Arena, Str, b32);  // exec.cpp
+// A command lookup can retain the selected file for the imminent spawn.
+struct Located {
+    Str  native;
+    Str  ext;     // extension the lookup appended, if any
+    Stat st;
+    i32  err;
+};
+
+static Stat pathstat(Shell *, Arena, Str, b32, Located * = 0, Arena * = 0);  // exec.cpp
 
 // Is a resolved /proc entry ours: /proc/self or /proc/$$?
 static b32 procself(Shell *sh, PathRes r)

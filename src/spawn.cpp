@@ -322,7 +322,7 @@ static b32 canexec(Shell *sh, Stat st)
 // has one or ends in a dot. The result is relative when the PATH entry
 // is, as bash shows it.
 template<i32 why = W_COMMAND>
-static Str pathsearch(Shell *sh, Arena *a, Str path, Str name, iz nth = 0)
+static Str pathsearch(Shell *sh, Arena *a, Str path, Str name, iz nth = 0, Located *hit = 0)
 {
     b32 exts  = tryexts(sh, name);
     u8  sep   = listsep(sh);
@@ -334,7 +334,7 @@ static Str pathsearch(Shell *sh, Arena *a, Str path, Str name, iz nth = 0)
         Str base = joinpath(a, dir, name);
         for (iz e = -1; e < (exts ? countof(winexts) : 0); e++) {
             Str  cand = e<0 ? base : concat(a, base, winexts[e]);
-            Stat st   = pathstat(sh, *a, cand, 1|why);
+            Stat st   = pathstat(sh, *a, cand, 1|why, nth ? 0 : hit, a);
             if (st.err || st.type==FT_DIR) continue;
             if (!canexec(sh, st)) {
                 lose = lose.data ? lose : cand;
@@ -349,15 +349,15 @@ static Str pathsearch(Shell *sh, Arena *a, Str path, Str name, iz nth = 0)
 }
 
 // Search PATH for the nth match of an executable name.
-static Str pathlookup(Shell *sh, Arena *a, Str name, iz nth = 0)
+static Str pathlookup(Shell *sh, Arena *a, Str name, iz nth = 0, Located *hit = 0)
 {
     Got g = getplain(sh, a, "PATH");
     if (!g.set) {
         // As bash: only the working directory, giving the bare name
-        Stat st = pathstat(sh, *a, name, 1|W_COMMAND);
+        Stat st = pathstat(sh, *a, name, 1|W_COMMAND, hit, a);
         return !nth && !st.err && st.type!=FT_DIR ? name : Str{};
     }
-    return pathsearch(sh, a, g.value, name, nth);
+    return pathsearch(sh, a, g.value, name, nth, hit);
 }
 
 // A path the shell was given to run, as it runs it (locate): in native
@@ -631,15 +631,6 @@ struct Target {
                          // descriptors above 2 pass in lpReserved2
     b32        self;     // our own shell, which opens /dev/fd/N itself
     b32        cygwin;   // an MSYS2 or Cygwin program
-};
-
-// A file to run, by the name the shell has for it: its native path and
-// status, with msys mode's .exe suffix rule.
-struct Located {
-    Str  native;
-    Str  ext;     // extension the lookup appended, if any
-    Stat st;
-    i32  err;
 };
 
 static Located locate(Shell *sh, Arena *a, Str path)
@@ -927,7 +918,8 @@ static Str findinterp(Shell *sh, Arena *a, Str interp)
 // kind of target decides the image, the command line's quoting and
 // conversions, and the environment (notes/m5a.md, step 7). #! lines
 // nest up to four deep.
-static Target wintarget(Shell *sh, Arena *a, Str path, Str *argv, iz argc, Slice<Str> env)
+static Target wintarget(Shell *sh, Arena *a, Str path, Str *argv, iz argc, Slice<Str> env,
+                        Located *hit = 0)
 {
     Target     t = {};
     Slice<Str> v = {};
@@ -936,7 +928,7 @@ static Target wintarget(Shell *sh, Arena *a, Str path, Str *argv, iz argc, Slice
 
     Str file = path;
     for (i32 depth = 0;; depth++) {
-        Located l = locate(sh, a, file);
+        Located l = !depth && hit && hit->native.data ? *hit : locate(sh, a, file);
         if ((l.err==E_NOENT || (LIBMODE && hostnoent(l.err))) && !depth && unixpath(sh, file)) {
             // busybox-w32: a missing /bin/X, /usr/bin/X, /sbin/X or
             // /usr/sbin/X is X by name (configure's SHELL=/bin/sh)

@@ -4420,7 +4420,10 @@ static i32 b_command(Shell *sh, Str *args, iz nargs, Arena scratch)
             return 127;
         }
     }
-    env = envlastarg(sh, &scratch, env, found.data ? found : args[i]);
+    if constexpr (LIBMODE) {
+        Str name = found.data ? found : args[i];
+        env = envlastarg(&scratch, env, find(name, "/")>=0 ? name : pathlookup(sh, &scratch, name));
+    }
     sh->inplacenow = inplaceat(sh, sh->current);  // as bash, which execs it so too
     if (sh->inplacenow && !sh->inplace.pipe) env = lowershlvl(sh, &scratch, env, 1);
     i32 status = runexternal(sh, scratch, args+i, nargs-i, env, found);
@@ -4547,7 +4550,7 @@ static i32 b_exec(Shell *sh, Str *args, iz nargs, Arena scratch)
                 execsigs(sh, 1);
             }
             sh->inplacenow = 1;  // a script without #! takes the shell's place
-            status = runexternal(sh, scratch, argv, nargs-i, env, whole, argv0.data!=0);
+            status = runexternal(sh, scratch, argv, nargs-i, env, whole, argv0.data!=0, 0);
             sh->inplacenow = 0;
             sh->execing = 0;
             if (inplace) {
