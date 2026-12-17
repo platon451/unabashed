@@ -2255,7 +2255,10 @@ static i32 printfmt(PrintfEnv *env, Buf *out, Str fmt, Str *args, iz nargs)
                 i += tescape(env, out, fmt, i+1, ESC_FORMAT, 0);
                 continue;
             } else if (c != '%') {
-                putbyte(out, c);
+                iz end = i + 1;
+                while (end<fmt.len && fmt[end]!='%' && fmt[end]!='\\') end++;
+                print(out, span(fmt.data+i, fmt.data+end));
+                i = end - 1;
                 continue;
             }
 
