@@ -248,13 +248,27 @@ static void storerehold(Store *st, i32 hold)
     if (!hold && st->defer && st->defer->len) sflush(st);
 }
 
+// Like salloc then a copy, but writing each byte once: the copy, then
+// zeros over the rest of the block, which images must not leave stale.
 static Str sclone(Store *st, Str s)
 {
     Str r = {};
     if (s.data) {
-        r.data = (u8 *)salloc(st, s.len?s.len:1);
+        iz   size = s.len ? s.len : 1;
+        i32  c    = sizeclass(size);
+        iz   real = c<NFREE ? (iz)16<<c : (size + 15) & -16;
+        byte *p;
+        if (c < NFREE && st->free[c]) {
+            Free *f = st->free[c];
+            st->free[c] = f->next;
+            p = (byte *)f;
+        } else {
+            p = (byte *)allocraw<Block>(&st->a, real/16);
+        }
+        r.data = (u8 *)p;
         r.len  = s.len;
         copybytes(r.data, s.data, s.len);
+        __builtin_memset(p+s.len, 0, (uz)(real-s.len));
     }
     return r;
 }
