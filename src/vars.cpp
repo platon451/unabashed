@@ -1522,6 +1522,19 @@ static b32 setvar(Shell *sh, Arena scratch, Str name, Str value, i32 flags = 0)
         // BASH_ALIASES=v defines the alias 0, as bash's assign_aliasvar
         return setelem(sh, scratch, name, 0, "0", value, flags|SV_FORCE);
     }
+    // Plain += can fill the unused tail of an owned store block. Stay
+    // in its size class: sfreestr infers the class from the new length.
+    if ((flags & SV_APPEND) && !val->dyn && !st->hold && val->str.data &&
+            (byte *)val->str.data>=st->mark &&
+            !(val->attrs & (V_INTEGER|V_LOWER|V_UPPER|V_CAPITAL|V_NAMEREF))) {
+        i32 c = sizeclass(val->str.len);
+        if (c<NFREE && (uz)value.len<=((uz)16<<c)-(uz)val->str.len) {
+            copybytes(val->str.data+val->str.len, value.data, value.len);
+            val->str.len += value.len;
+            assigned(sh, val, name, flags);
+            return 1;
+        }
+    }
     Str old = val->dyn && (flags & SV_APPEND) ? dynvalue(sh, &scratch, val) : valstr(&scratch, val);
     b32 ran = val->attrs & V_INTEGER;
     value = assignedvalue(sh, &scratch, val->attrs, old, value, flags);
