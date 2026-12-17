@@ -91,6 +91,16 @@ static X *newx(Shell *sh, Arena *a)
     return x;
 }
 
+struct ByteStops {
+    u8 stop[256] = {};
+
+    constexpr ByteStops(char const *chars)
+    {
+        for (; *chars; chars++) stop[(u8)*chars] = 1;
+        stop[0] = 1;
+    }
+};
+
 // Does the word expand to itself, one field, under any flags? None of
 // its bytes starts an expansion, quotes, a tilde, a brace expansion, a
 // pattern (extglob too) or a procsub, and none is a CR, which native
@@ -2826,8 +2836,13 @@ static void expandtext(X *x, Str s, i32 ctx, iz from = 0)
             continue;
         }
 
-        xputc(x, c, lit);
-        i++;
+        // This byte is literal. Batch the following bytes up to anything
+        // special in any context, including subscripts and :~ assignments.
+        static constexpr ByteStops special("$`'\"\\[<>:~");
+        iz beg = i++;
+        while (i<s.len && !special.stop[s[i]]) i++;
+        if (i==beg+1) xputc(x, c, lit);
+        else xput(x, span(s.data+beg, s.data+i), lit);
     }
     x->text   = outer;
     x->textdq = outerdq;
@@ -3369,10 +3384,15 @@ static b32 simpleexpand(Shell *sh, Arena *a, Str text, Slice<Str> *out)
         if (!s.value.len) return 1;  // unquoted empty: removed
         b32 ifsset;
         Str ifs = ifsvalue(sh, a, &ifsset);
-        u8  stop[256] = {};
-        for (iz i = 0; i < ifs.len; i++) stop[ifs[i]] = 1;
-        stop['*'] = stop['?'] = stop['['] = stop['('] = 1;
-        stop['\\'] = stop['\r'] = stop[0] = 1;
+        static constexpr ByteStops usual("*?[(\\\r \t\n");
+        u8 custom[256];
+        u8 const *stop = usual.stop;
+        if (ifs != " \t\n") {
+            static constexpr ByteStops fixed("*?[(\\\r");
+            __builtin_memcpy(custom, fixed.stop, sizeof(custom));
+            for (iz i = 0; i < ifs.len; i++) custom[ifs[i]] = 1;
+            stop = custom;
+        }
         for (iz i = 0; i < s.value.len; i++) {
             if (stop[s.value[i]]) return 0;
         }
