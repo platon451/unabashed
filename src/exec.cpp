@@ -361,8 +361,14 @@ static void keepcmdtext(Shell *sh, byte *beg, byte *end)
     Str    s       = cmdtext(sh, &scratch);
     Store *st      = sh->store;
     Str    old     = sh->cmdtext;
-    sh->cmdtext = sclone(st, s);
     sh->cmdnode = 0;
+    if (s.len && !st->hold && old.data && (byte *)old.data >= st->mark &&
+            sizeclass(old.len) < NFREE && sizeclass(s.len) == sizeclass(old.len)) {
+        copybytes(old.data, s.data, s.len);
+        sh->cmdtext = {old.data, s.len};
+        return;
+    }
+    sh->cmdtext = sclone(st, s);
     if ((byte *)old.data >= st->mark) {
         sfreestr(st, old);
     }
