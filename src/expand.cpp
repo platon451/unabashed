@@ -81,13 +81,13 @@ static Arith evalinteger(Shell *, Arena *, Str);
 static Arith arithraw(Shell *, Arena *, Str);
 static void checkstack(Shell *);
 
-static X *newx(Shell *sh, Arena *a)
+static X *newx(Shell *sh, Arena *a, iz cap = 64)
 {
     X *x = alloc<X>(a);
     x->sh    = sh;
     x->a     = a;
-    x->data  = Buf(a, 64);
-    x->flags = Buf(a, 64);
+    x->data  = Buf(a, cap);
+    x->flags = Buf(a, cap);
     return x;
 }
 
@@ -3748,7 +3748,11 @@ static Str expandregex(Shell *sh, Arena *a, Str text, i32 ctx = 0)
 // Expand a here-document body.
 static Str expandheredoc(Shell *sh, Arena *a, Str body)
 {
-    X *x = newx(sh, a);
+    // Unlike a word, quotes and glob characters in the body are literal.
+    iz i = 0;
+    while (i<body.len && body[i]!='$' && body[i]!='`' && body[i]!='\\') i++;
+    if (i==body.len) return body;
+    X *x = newx(sh, a, body.len>64 ? body.len : 64);
     x->nosplit = 1;
     expandinto(x, body, XC_HEREDOC);
     return finish(&x->data);
