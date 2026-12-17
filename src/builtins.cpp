@@ -3616,6 +3616,24 @@ static i32 b_read(Shell *sh, Str *args, iz nargs, Arena scratch)
                 alen = alen<0 ? 0 : alen;
             }
         }
+        // A complete plain line in the first block needs neither the
+        // byte loop nor character counting. Leave escapes, NULs and
+        // newline translation to the general path.
+        if (!aoff && alen && !line.len && held==NOHELD && nchars<0 &&
+            !exact && ahead[alen-1]==delim && delim!='\r') {
+            iz k = 0;
+            for (; k<alen-1; k++) {
+                u8 b = ahead[k];
+                if (!b || b==delim || (!raw && b=='\\') ||
+                    ((crlf || nocr) && b=='\r')) break;
+            }
+            if (k == alen-1) {
+                s = {ahead, k};
+                e = {alloc<u8>(&scratch, k), k};
+                done = 1;
+                break;
+            }
+        }
         i32 c;
         if (held != NOHELD) {
             c    = held;
