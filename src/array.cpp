@@ -165,20 +165,24 @@ static void hgrow(Store *st, Array *a)
 // Store a value (already store memory) under key, freeing any old one.
 static void hput(Store *st, Array *a, Str key, Str val)
 {
-    HItem *t = hfind(a, key);
-    if (t) {
-        sfreestr(st, t->val);
-        t->val = val;
-        return;
+    u32 h = hashkey(key);
+    if (a->n) {
+        for (HItem *t = a->bucket[h & (a->nbuckets-1)]; t; t = t->next) {
+            if (t->hash==h && t->key==key) {
+                sfreestr(st, t->val);
+                t->val = val;
+                return;
+            }
+        }
     }
     if (a->n >= a->nbuckets*2) {
         hgrow(st, a);
     }
-    t = (HItem *)salloc(st, sizeof(HItem));
-    t->hash = hashkey(key);
+    HItem *t = (HItem *)salloc(st, sizeof(HItem));
+    t->hash = h;
     t->key  = sclone(st, key);
     t->val  = val;
-    iz i = t->hash & (a->nbuckets-1);
+    iz i = h & (a->nbuckets-1);
     t->next = a->bucket[i];
     a->bucket[i] = t;
     a->n++;
