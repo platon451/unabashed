@@ -1212,8 +1212,23 @@ static Str utf8substring(X *x, Str name, Str v, i64 off, Str len, b32 haslen)
         b = utf8skip(v, 0, start);
     } else {
         start = off;
-        b     = utf8skip(v, 0, start);
+        // Only remember an owned scalar, never a temporary expansion.
+        // Store recycling and subshell rollback invalidate the cursor.
+        Store *st = x->sh->store;
+        Value *val = v.len>=256 ? rawlookup(x->sh, name) : 0;
+        b32 keep = val && !val->dyn && !val->arr && val->str.data==v.data && val->str.len==v.len;
+        if (keep && st->cursor.data==v.data && st->cursor.len==v.len && start>=st->charpos) {
+            b = utf8skip(v, st->bytepos, start-st->charpos);
+            b.n += st->charpos;
+        } else {
+            b = utf8skip(v, 0, start);
+        }
         if (b.n < start) return Str{v.data, 0};
+        if (keep) {
+            st->cursor = v;
+            st->charpos = start;
+            st->bytepos = b.at;
+        }
     }
     iz lim = v.len;
     if (haslen) {

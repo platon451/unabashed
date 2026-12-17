@@ -117,6 +117,9 @@ struct Defer {      // blocks freed while the store was held: 4 KiB
 };
 
 struct Store {
+    Str cursor;
+    i64 charpos;
+    iz bytepos;
     Arena    a;
     byte    *base;          // start of the store's memory
     byte    *mark;          // innermost subshell's watermark, or 0
@@ -155,6 +158,7 @@ static byte *salloc(Store *st, iz size)
 // sees garbage at once rather than whenever the block is reused.
 static void sput(Store *st, void *p, i32 c)
 {
+    if (p==st->cursor.data) st->cursor = {};
     #ifdef STORE_POISON
     __builtin_memset(p, 0x55, (uz)16<<c);
     #endif
@@ -319,6 +323,7 @@ static Watermark storeenter(Store *st)
 
 static void storeleave(Store *st, Watermark *w)
 {
+    st->cursor = {};
     for (Journal *j = st->log; j; j = j->next) {
         *j->slot = j->old;
     }
