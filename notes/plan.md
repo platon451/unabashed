@@ -1,4 +1,16 @@
-# unabashed: a faithful bash 5.3 clone for w64devkit
+# unabashed: performance plan
+
+## Performance
+
+The main objective is to improve `bash.exe` performance, especially startup,
+short commands and script throughput, while preserving GNU Bash 5.3 behavior
+and MSYS path handling. Use [perf.md](perf.md) for optimization ideas,
+measurements and implementation status. Measure changes against a baseline
+and verify correctness using the procedures in `AGENTS.md`.
+
+The context, architecture and testing sections below are historical design
+material, not current milestones or implementation instructions. Consult the
+milestone notes, current source and runners before acting on older proposals.
 
 ## Context
 
@@ -284,28 +296,6 @@ Research and design reports (about 440 KB, our own summaries with bash source li
   - Shells compared: bash 5.3 (Linux), Git Bash/MSYS2 bash and busybox sh (Windows).
   - Checksums must match before timing. hyperfine needs installing.
   - Gates use vos instruction counts.
-
-
-## Milestones (each ends runnable, with exit criteria)
-
-Open issues are tracked in `notes/issues.md`, each assigned to a
-milestone. Every milestone's exit criteria include: each item assigned
-to it is fixed, or moved to a later milestone with a reason.
-
-| | Deliverable | Exit criteria |
-|---|---|---|
-| **M0** Foundation | `git init`; copy reports to `notes/`; base, Mem, API table; the 4 layers plus oracle stub; fibers on all layers; vos skeleton; `Dockerfile.bash53` and `tools/record`; sandbox runner; `-c 'echo hi; exit 3'` | x64 and i686 cross-builds; no CRT imports; PE 5.01; runs on XP; fiber ping-pong on every layer |
-| **M1** Parser and printer | full grammar, heredocs, aliases, comsub/funsub parse and reprint, alias-in-comsub rules, syntax-error text, canonical `declare -f` printing | parse fuzzer reaches the fixed point with no crashes in 24 h; recorded goldens match |
-| **M2** Sequential interpreter | store and journal; expansions; arithmetic; compound commands; functions and locals; virtual fds; synchronous `( )` and `$( )`; `[[ ]]` without `=~`; synchronous externals with the minimal native path layer; P0 builtins; `set -eux`; LINENO; message parity; CRLF | run-minimal passes on the vos; 1e7-iteration loops keep RSS flat; B1, B2, B7, B9, B10 beat bash |
-| **M3a** Concurrency | scheduler and fibers; Pipes; launcher fibers; procsub; heredocs; capture materialization; PIPESTATUS, pipefail, lastpipe; traps and SIGPIPE; POSIX I/O rules; fork-on-exec; interim fiber `&`, wait and coproc | category a green on the vos; chaos and isolate fuzzers clean; B8, B12 ≥10x bash |
-| **M3b** Win32 I/O | helpers and the File state machine; Peek-exact reads; RegisterWait; wake queue; Ctrl-C with the cooperative rule | sandbox integration tests pass; `f \| while read` plus Ctrl-C works in conhost and on XP |
-| **M4** Data and matching | arrays, assoc, namerefs, ERE, glob/extglob/globstar/GLOBSORT, printf floats, read/mapfile/getopts, `declare -p`, shopt/set lists | category b green; regex and glob differential fuzzing clean; B3–B6, B11, B13 beat bash |
-| **M5a** Windows paths and spawning | everything in §6; quoting by target kind; PATH cache; persona from argv[0]; startup files | Git Bash differential corpus green; trial w64devkit `sh.exe` builds autoconf projects and runs make; agent batch: shell's own time ≥5x lower than Git Bash's (m5a.md); configure workload vs busybox sh |
-| **M5b** Real background processes | copier image; self-spawn `&` and coproc; `os_fork`; signal channel (named section bitmask plus event); real-pid kill, wait and jobs | category c in the container; image fuzzer clean; `sh -c 'server &'` returns immediately |
-| **M6** Editor 1 | terminal layer, redisplay, full emacs keymap, kill ring, undo, isearch, history with `!`/fc, completion (columns, query, pager), inputrc basics, prompts, bracketed paste | vterm goldens; ptyrun differentials; winctl end to end on Win11 and XP; editor fuzzer clean |
-| **M7** Job control and fidelity | POSIX job control (shell parts of foreground jobs on fibers under `set -m`), POSIX mode, invocation, DEBUG/ERR/RETURN and extdebug, dirstack, select, ulimit, remaining builtins, original help text, rbash | category d and e pass list frozen in the manifest |
-| **M8** Performance and editor 2 | read-ahead pump, coalescing output to regular files, binding cache, copy-on-first-write fibers, 32-bit tuning; vi mode, bind, inputrc conditionals and macros, complete/compgen/compopt, bash-completion compatibility | every benchmark beats bash 5.3, Git Bash and busybox sh; the bash-completion sourcing benchmark beats bash |
-| **M9** w64devkit | Dockerfile build, bash/sh/ash/lash names, `w64devkit.c` launches the new shell, original man page, x64 and x86 releases | w64devkit runs entirely on unabashed; busybox `ash` removed from the alias list |
 
 
 ## Decisions taken without asking (recommendations from the design panel)
