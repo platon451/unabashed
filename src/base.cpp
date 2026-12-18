@@ -151,6 +151,7 @@ struct Mem {
     Os   *os;
     byte *commit;  // committed end
     byte *limit;   // reservation end
+    JmpBuf *overflow = {};  // optional bounded compilation, retry in scratch
 };
 
 // Provided by the platform layer: report out-of-memory and exit.
@@ -163,6 +164,7 @@ static void arenagrow(Arena *a, iz size, iz pad, iz count)
     Mem  *m     = a->mem;
     byte *limit = m ? m->limit : a->end;
     if (count >= (limit - a->beg - pad)/size) {
+        if (m && m->overflow) jmpback(*m->overflow);
         os_oom();
     }
     byte *need = a->beg + pad + count*size;

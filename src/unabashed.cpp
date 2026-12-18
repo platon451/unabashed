@@ -32,6 +32,7 @@ static Arena newarena(Os *os, iz reserve, b32 maybe = 0)
     m->os     = os;
     m->commit = base + head;
     m->limit  = base + reserve;
+    m->overflow = 0;
     Arena a = {};
     a.beg = base + sizeof(Mem);
     a.end = m->commit;

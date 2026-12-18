@@ -127,6 +127,15 @@ struct Sigproc {
 
 struct Editor;  // edit.cpp
 
+struct MatchCache {
+    byte *space;
+    Str key;
+    i32 flags;
+    PatComp pat;
+    PatSeq seq;
+    Regex *re;
+};
+
 struct ArithVar {
     Str name;
     u64 hash;
@@ -158,6 +167,8 @@ struct ArithCache {
 };
 
 struct Sched {
+    MatchCache patterns[4], regex;
+    iz nextpat;
     ArithCache *arith;
     iz nextarith;
     Os     *os;

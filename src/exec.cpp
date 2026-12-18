@@ -5356,13 +5356,68 @@ static void runsimple1(Shell *sh, Node *n, Arena scratch, Str *last, Str *who, T
 
 // Compound commands
 
+// Compiled programs live with the scheduler, outside rollback and child
+// images. If a program outgrows its slot, retry with normal scratch.
+static b32 compilematch(Shell *sh, MatchCache *c, Str text, i32 flags, b32 wide,
+                        b32 regex, Stackguard *guard, b32 (*stop)(void *))
+{
+    iz size = regex ? 65536 : 16384;
+    Arena *pool = &sh->sched->a;
+    if (!c->space) {
+        byte *limit = pool->mem ? pool->mem->limit : pool->end;
+        if (limit-pool->beg < 8*size) return 0;
+        c->space = (byte *)allocbytes(pool, size);
+    }
+    c->key = {};
+    c->re = 0;
+    JmpBuf jb;
+    if (jmpset(jb)) return 0;
+    Mem mem = {0, c->space+size, c->space+size, &jb};
+    Arena a = {c->space, mem.limit, &mem};
+    Str key = clone(&a, text);
+    if (regex) {
+        c->re = rxcompile(key, flags, &a, stop, sh, guard).re;
+        if (!c->re) return 0;
+    } else {
+        c->pat = {};
+        c->seq = patcompile(&c->pat, key, flags, wide, &a);
+    }
+    c->flags = flags;
+    c->key = key;
+    return 1;
+}
+
+static b32 condmatch(Shell *sh, Str pat, Str word, i32 flags, Arena a)
+{
+    if (!(flags & PM_NOCASE)) {
+        if (literalpat(pat, flags)) return pat==word;
+        if (pat.len && (!(flags & PM_UTF8) || allascii(pat))) {
+            if (pat[0]=='*' && literalpat(cuthead(pat, 1), flags)) return endswith(word, cuthead(pat, 1));
+            if (pat[pat.len-1]=='*' && literalpat(cuttail(pat, 1), flags)) return startswith(word, cuttail(pat, 1));
+        }
+    }
+    if (pat.len>256) return patmatch(pat, word, flags, a);
+    b32 wide = (flags&PM_UTF8) && !(allascii(pat) && allascii(word)) && glibcvalid(pat) && glibcvalid(word);
+    Sched *s = sh->sched;
+    for (iz i = 0; i<countof(s->patterns); i++) {
+        MatchCache *c = s->patterns+i;
+        if (c->key.data && c->flags==flags && c->pat.wide==wide && c->key==pat) {
+            return runpat(c->seq, &c->pat, word, flags, wide, a);
+        }
+    }
+    MatchCache *c = s->patterns+s->nextpat;
+    s->nextpat = (s->nextpat+1)%countof(s->patterns);
+    if (!compilematch(sh, c, pat, flags, wide, 0, 0, 0)) return patmatch(pat, word, flags, a);
+    return runpat(c->seq, &c->pat, word, flags, wide, a);
+}
+
 static b32 casematch(Shell *sh, Arena *a, Str word, Word *patterns)
 {
     i32 pf = patflags(sh);
     if (sh->shopt[S_NOCASEMATCH]) pf |= PM_NOCASE;
     for (Word *p = patterns; p; p = p->next) {
         Str pat = expandpattern(sh, a, p->text, wordctx(sh, p));
-        if (patmatch(pat, word, pf, *a)) return 1;
+        if (condmatch(sh, pat, word, pf, *a)) return 1;
     }
     return 0;
 }
@@ -5565,7 +5620,14 @@ static i32 condregex(Shell *sh, Arena a, Str s, Str re)
     if (sh->shopt[S_NOCASEMATCH]) flags |= REX_ICASE;
     if (sh->utf8) flags |= REX_UTF8;
     Stackguard g = shellguard(sh);
-    RxComp rc = rxcompile(re, flags, &a, rxsigstop, sh, &g);
+    MatchCache *c = &sh->sched->regex;
+    RxComp rc = {};
+    if ((c->re && c->flags==flags && c->key==re) ||
+        (re.len<=512 && compilematch(sh, c, re, flags, 0, 1, &g, rxsigstop))) {
+        rc.re = c->re;
+    } else {
+        rc = rxcompile(re, flags, &a, rxsigstop, sh, &g);
+    }
     if (!rc.re && rc.err<0) {
         sigfatal(sh);  // stopped by a signal that ends this level
         return 2;
@@ -5680,7 +5742,7 @@ static i32 condevalprimary(Shell *sh, Arena *a, Cond *c)
             tracecond(sh, *a, c->invert, op, lhs, &pat);
             i32 pf  = patflags(sh) | PM_EXTGLOB;  // always, as in bash
             if (sh->shopt[S_NOCASEMATCH]) pf |= PM_NOCASE;
-            b32 m = patmatch(pat, lhs, pf, *a);
+            b32 m = condmatch(sh, pat, lhs, pf, *a);
             r = (op=="!=") == m;
         } else if (op == "=~") {
             Str rhs = expandregex(sh, a, c->right->op->text, wordctx(sh, c->right->op));
