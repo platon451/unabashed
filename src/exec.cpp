@@ -1666,6 +1666,42 @@ static Word *fileread(Shell *sh, Arena *a, Str src)
 {
     Str t = trim(src);
     if (!t.len || t[0]!='<') return {};
+    if (t.len>1 && (t[1]=='<' || t[1]=='>' || t[1]=='&')) return {};
+    iz i = 1;
+    for (; i<t.len && (t[i]==' ' || t[i]=='\t'); i++) {}
+    if (i < t.len) {
+        Str w = cuthead(t, i);
+        if (w.len>=2 && w[0]=='\'' && w[w.len-1]=='\'') {
+            b32 ok = 1;
+            for (iz k = 1; ok && k < w.len-1; k++) {
+                u8 c = w[k];
+                ok = c!='\'' && c!='\n' && c!='\r' && c!=0;
+            }
+            if (ok) return newword(a, w, W_QUOTED);
+        } else if (w.len>=2 && w[0]=='"' && w[w.len-1]=='"') {
+            b32 ok = 1, dollar = 0;
+            for (iz k = 1; ok && k < w.len-1; k++) {
+                u8 c = w[k];
+                if (c == '$') dollar = 1;
+                else if (c=='"' || c=='\\' || c=='`' || c=='(' || c=='{' ||
+                         c=='\n' || c=='\r' || c==0) ok = 0;
+            }
+            if (ok) return newword(a, w, W_QUOTED | (dollar ? W_HASDOLLAR : 0));
+        } else {
+            b32 ok = 1, dollar = 0;
+            for (iz k = 0; ok && k < w.len; k++) {
+                u8 c = w[k];
+                if (c == '$') {
+                    dollar = 1;
+                } else if (c<=' ' || c=='|' || c=='&' || c==';' || c=='(' || c==')' ||
+                           c=='<' || c=='>' || c=='\'' || c=='"' || c=='\\' || c=='`' ||
+                           c=='#' || c=='=' || c=='{' || c=='}') {
+                    ok = 0;
+                }
+            }
+            if (ok) return newword(a, w, dollar ? W_HASDOLLAR : 0);
+        }
+    }
     Arena tmp = *a;
     Lexer *L = newlexer(&tmp, t);
     parselimit(sh, L);
