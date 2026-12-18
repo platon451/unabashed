@@ -1489,8 +1489,7 @@ static void cfatalstatus(Shell *sh, Escape *e)
 [[gnu::noinline]]
 static i32 subshell(Shell *sh, SubJob *j, Arena scratch, Buf *cap)
 {
-    Shell    *saved = alloc<Shell>(&scratch);  // large: not on the stack
-    *saved = *sh;
+    Shell    *saved = alloccopy(&scratch, sh);  // large: not on the stack
     Watermark w     = storeenter(sh->store);
     // An escape ends the level: its EXIT trap runs amid what the
     // abandoned frames left, as bash's does, then saved restores all
@@ -3868,8 +3867,7 @@ static i32 runexternal(Shell *sh, Arena a, Str *argv, iz argc, Slice<Str> env,
             }
             return err==E_NOENT ? 127 : 126;
         }
-        Shell *saved = alloc<Shell>(&a);  // large: not on the stack
-        *saved = *sh;
+        Shell *saved = alloccopy(&a, sh);  // large: not on the stack
         Fdsave fds = savefds(sh, &a);
         Watermark w = storeenter(sh->store);
         Escape e;
