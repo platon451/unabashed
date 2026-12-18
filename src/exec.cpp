@@ -4986,7 +4986,11 @@ static b32 simpleprep(Shell *sh, Node *n, Arena *a, Str *last, Str *who, Temps *
         b32 refs  = cw && arrayvarbuiltin(sh, cw->text);
         b32 unset = refs && cw->text=="unset";
         argv = first;
-        for (Word *w = rest->next; w; w = w->next) {
+        if (!asgn && !refs && rest->next) {
+            Slice<Str> more = expandwords(sh, a, rest->next, 0);
+            for (iz i = 0; i < more.len; i++) argv = push(a, argv, more[i]);
+        }
+        for (Word *w = asgn||refs ? rest->next : 0; w; w = w->next) {
             Word one2 = *w;
             one2.next = 0;
             Slice<Str> more;
@@ -5067,14 +5071,16 @@ static b32 simpleprep(Shell *sh, Node *n, Arena *a, Str *last, Str *who, Temps *
     Func    *fn = 0;
     Builtin *bi = named ? usablebuiltin(sh, entry) : findbuiltin(sh, name);
     b32 special = bi && (bi->flags & B_SPECIAL);
+    b32 looked  = 0;
     if (!(special && sh->opt[O_POSIX])) {
         // as bash, a name with a slash too, outside POSIX mode
-        if (!sh->opt[O_POSIX] || !haspath(sh, name)) fn = findfunc(sh, name);
+        looked = !sh->opt[O_POSIX] || !haspath(sh, name);
+        if (looked) fn = findfunc(sh, name);
     }
     b32 persist = special && sh->opt[O_POSIX];
     // A binding runs its variable's hook (a setlocale warning) as it is
     // made only for a builtin or function, as bash's assign_in_env
-    b32 hooks = nassign && (bi || fn || findfunc(sh, name));
+    b32 hooks = nassign && (bi || fn || (!looked && findfunc(sh, name)));
 
     Assign *as = alloc<Assign>(a, nassign);
     nassign = bindtemps(sh, a, assigns, nassign, as, tb, hooks, persist,
@@ -5134,7 +5140,7 @@ static b32 simpleprep(Shell *sh, Node *n, Arena *a, Str *last, Str *who, Temps *
     b32 commit   = execonly && !sh->subshell;
     i64 lastbg   = sh->lastbg;
     Str savedname = sh->bltname;
-    if (n->redirs && findbuiltin(sh, name)) sh->bltname = name;  // for messages
+    if (n->redirs && bi) sh->bltname = name;  // for messages
     b32 keep       = (execonly && !commit) || n==sh->keepredirs;
     b32 child      = n->redirs && !jobspec && forksfirst(sh, argv, ex);
     b32 hide = tb && tb->n && n->redirs && !jobspec;
