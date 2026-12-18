@@ -7082,9 +7082,135 @@ static i32 runsource(Shell *sh, Str src, Str iname, Arena scratch, b32 reader, i
     return status;
 }
 
+static b32 compilecomsub(Shell *sh, ParseCache *c, Str src, u32 flags, i32 line)
+{
+    iz size = 16384;
+    Arena *pool = &sh->sched->a;
+    if (!c->space) {
+        byte *limit = pool->mem ? pool->mem->limit : pool->end;
+        if (limit - pool->beg < 8*size) return 0;
+        c->space = (byte *)allocbytes(pool, size);
+        c->size  = size;
+    } else {
+        keepcmdtext(sh, c->space, c->space + c->size);
+    }
+    c->key = {};
+    c->cmd = 0;
+    JmpBuf jb;
+    if (jmpset(jb)) {
+        c->key = {};
+        c->cmd = 0;
+        return 0;
+    }
+    Mem   mem  = {0, c->space + size, c->space + size, &jb};
+    Arena a    = {c->space, mem.limit, &mem};
+    Str   key  = clone(&a, src);
+    Str   text = dropcr(&a, key, crmode(sh));
+    Lexer *L   = newlexer(&a, text);
+    L->dstart        = sh->dstart;
+    L->newunit       = 1;
+    L->lineno        = line - 1;
+    L->aliases       = &sh->aliases;
+    parselimit(sh, L);
+    L->expandaliases = L->aliasopt = sh->shopt[S_EXPAND_ALIASES] && !sh->opt[O_POSIX];
+    L->extglob       = L->extglobopt = sh->shopt[S_EXTGLOB];
+    L->posix         = sh->opt[O_POSIX];
+    L->extquote      = sh->shopt[S_EXTQUOTE];
+    L->utf8          = sh->utf8;
+    L->subshell      = sh->subshell;
+    Parsed r = parseunit(L);
+    if (r.status != PARSE_OK || !r.cmd || L->msgs || L->overflow ||
+            L->current != T_EOF || L->srcpos < L->src.len) {
+        return 0;
+    }
+    i32 endline   = L->lineno;
+    i32 redirline = L->redirline;
+    u32 pst       = L->pst;
+    Parsed r2 = parseunit(L);
+    if (r2.status != PARSE_EOF || L->msgs || L->overflow) {
+        return 0;
+    }
+    c->flags     = flags;
+    c->line      = line;
+    c->endline   = endline;
+    c->redirline = redirline;
+    c->pst       = pst;
+    c->cmd       = r.cmd;
+    c->key       = key;
+    return 1;
+}
+
 static i32 runsource1(Shell *sh, Str src, Str iname, Arena scratch, b32 reader, i32 line,
                       b32 (*fill)(void *, Lexer *), void *fillctx, b32 comsub, b32 hist)
 {
+    if (comsub && !reader && !fill && !hist &&
+            !sh->opt[O_VERBOSE] && !sh->opt[O_NOEXEC] &&
+            !sh->prettyprint && !sh->dumpstrings &&
+            !sh->staleredir && src.len > 0 && src.len <= 256) {
+        b32 expalias = sh->shopt[S_EXPAND_ALIASES] && !sh->opt[O_POSIX];
+        b32 pstcomp  = sh->lexer && (sh->lexer->pst & PST_COMPASSIGN);
+        if ((!expalias || !sh->aliases) && !pstcomp) {
+            u32 flags = (sh->shopt[S_EXTGLOB] ? 1u : 0u) |
+                        (sh->opt[O_POSIX] ? 2u : 0u) |
+                        (sh->shopt[S_EXTQUOTE] ? 4u : 0u) |
+                        (sh->utf8 ? 8u : 0u) |
+                        ((u32)crmode(sh) << 4);
+            Sched *s = sh->sched;
+            ParseCache *hit = 0;
+            for (iz i = 0; i < countof(s->comsub); i++) {
+                ParseCache *c = s->comsub + i;
+                if (c->key.data && c->flags == flags && c->line == line && c->key == src) {
+                    hit = c;
+                    break;
+                }
+            }
+            if (!hit) {
+                for (iz k = 0; k < countof(s->comsub); k++) {
+                    iz idx = (s->nextcomsub + k) % countof(s->comsub);
+                    ParseCache *c = s->comsub + idx;
+                    if (c->active > 0 && c->active <= sh->capdepth) continue;
+                    s->nextcomsub = (idx + 1) % countof(s->comsub);
+                    if (compilecomsub(sh, c, src, flags, line)) hit = c;
+                    break;
+                }
+            }
+            if (hit) {
+                Lexer *outer     = sh->lexer;
+                Str    oname     = sh->iname;
+                i32    oneshot   = sh->oneshot;
+                sh->oneshot      = 0;
+                i32    entryline = sh->line;
+                if (!sh->penest++) sh->peline = entryline;
+                sh->pezero       = 0;
+                sh->iname        = iname;
+                sh->lexeof       = 1;
+                sh->line         = hit->endline;
+                sh->ctlline      = hit->endline;
+                if (sh->jobs && !outer) notifyjobs(sh, scratch);
+                if (outer) reapended(sh);
+                if (oneshot && !fgjobctl(sh)) {
+                    sh->inplace.node  = inplacecmd(hit->cmd, oneshot == 3);
+                    sh->inplace.level = sh->subshell + 1;
+                    sh->inplace.traps = 1;
+                    sh->inplace.funcs = oneshot > 1;
+                }
+                i32 prevactive = hit->active;
+                hit->active    = sh->capdepth ? sh->capdepth : 1;
+                runcommand(sh, hit->cmd, scratch, 0);
+                hit->active    = prevactive;
+                keepcmdtext(sh, hit->space, hit->space + hit->size);
+                if (outer && outer->subshell == sh->subshell) {
+                    outer->redirline = hit->redirline;
+                    outer->pst = (outer->pst & ~PST_COMPASSIGN) | (hit->pst & PST_COMPASSIGN);
+                }
+                sh->lexer = outer;
+                sh->iname = oname;
+                sh->penest--;
+                sh->line  = entryline;
+                return sh->status;
+            }
+        }
+    }
     byte *beg = scratch.beg;
     byte *end = scratch.mem ? scratch.mem->limit : scratch.end;
     byte *floor = scratch.mem ? scratch.mem->commit : scratch.end;

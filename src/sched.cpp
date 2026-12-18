@@ -136,6 +136,19 @@ struct MatchCache {
     Regex *re;
 };
 
+struct ParseCache {
+    byte *space;
+    iz    size;
+    Str   key;
+    u32   flags;
+    i32   line;
+    i32   endline;
+    i32   redirline;
+    u32   pst;
+    i32   active;   // capdepth while executing, 0 when idle
+    Node *cmd;
+};
+
 struct ArithVar {
     Str name;
     u64 hash;
@@ -169,6 +182,8 @@ struct ArithCache {
 struct Sched {
     MatchCache patterns[4], regex;
     iz nextpat;
+    ParseCache comsub[8];
+    iz nextcomsub;
     ArithCache *arith;
     iz nextarith;
     Os     *os;
