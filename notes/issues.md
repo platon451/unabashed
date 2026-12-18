@@ -197,6 +197,11 @@ limits) and tools/ubhost.expect. Not yet fixed:
 
 ## Test infrastructure
 
+- On Windows x64, the vos image audit intermittently reported `image
+  escapes its region at offset 4128 to 0000015e00000000` on six exec
+  specs, including 1024 and 1046. In this GCC 16.2 build that word is
+  `Shell.rl[RL_SIGPENDING].err` and its padding, not a pointer. The
+  same batch passed in a fresh process.
 - t/exec/634-coproc races, in bash as in ours: the first coprocess
   answers and exits at once, and if the shell reaps it before line 7's
   `read <&${COPROC[0]}` expands, COPROC is unset ("ambiguous
@@ -251,6 +256,9 @@ limits) and tools/ubhost.expect. Not yet fixed:
 
 Moved from M5a: limits of the test tiers, not of the shell.
 
+- `t/win32/027-pipe-handoff.sh` on Windows build 26300: both normal
+  and XP I/O printed `st=142`, `l1`, `end`, missing `l2`. Reproduced
+  on the pre-optimization x64 executable too. Cause undetermined.
 - **t/winvos/ is a hand-checked baseline**, not oracle output (steps
   4-8, specs 001-017 and 024); change it deliberately.
 - **FUZZ_WIN only runs the native persona**; the msys persona and the
