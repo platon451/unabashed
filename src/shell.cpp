@@ -128,6 +128,7 @@ struct Store {
     u32      serial;        // innermost subshell, for deduplication
     byte    *floor;         // outermost subshell's watermark, or 0
     b32      vproc;         // a vproc's: may end before vprocs it starts
+    b32      image;         // a background image's: no stale bytes in blocks
     i32      hold;          // holders of views at this level: frees wait
     Defer   *defer;         // what they wait to free, newest first
 };
@@ -248,8 +249,10 @@ static void storerehold(Store *st, i32 hold)
     if (!hold && st->defer && st->defer->len) sflush(st);
 }
 
-// Like salloc then a copy, but writing each byte once: the copy, then
-// zeros over the rest of the block, which images must not leave stale.
+// Like salloc then a copy, but writing each byte once. Only an image
+// clears the rest of the block: the closure audit reads every word of
+// it, and a reused block holds old bytes. Elsewhere nothing reads past
+// the length, which test builds check by filling the rest instead.
 static Str sclone(Store *st, Str s)
 {
     Str r = {};
@@ -268,7 +271,14 @@ static Str sclone(Store *st, Str s)
         r.data = (u8 *)p;
         r.len  = s.len;
         copybytes(r.data, s.data, s.len);
-        __builtin_memset(p+s.len, 0, (uz)(real-s.len));
+        if (st->image) {
+            __builtin_memset(p+s.len, 0, (uz)(real-s.len));
+        }
+        #ifdef STORE_POISON
+        else {
+            __builtin_memset(p+s.len, 0x55, (uz)(real-s.len));
+        }
+        #endif
     }
     return r;
 }

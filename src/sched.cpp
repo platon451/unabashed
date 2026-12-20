@@ -173,6 +173,7 @@ struct ArithCache {
     u64       hash;
     i32       len;
     u8        valid;   // 1: compiled, 2: declined
+    u8        misses;  // element reads that declined at run time
     u8        ninst;
     u8        nvars;
     ArithVar  vars[ARITH_MAX_VARS];
@@ -186,6 +187,7 @@ struct Sched {
     iz nextcomsub;
     ArithCache *arith;
     iz nextarith;
+    struct File *nullsink;  // writes to /dev/null: see nullsink
     Os     *os;
     Arena   a;           // tasks, fibers and pipes; pooled, never reset
     Task    main;        // the thread's own fiber

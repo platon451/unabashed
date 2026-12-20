@@ -576,6 +576,7 @@ static Image imagebuild(Shell *sh, Node *n, ImageRef im, b32 keepjobs = 0)
     r.mem     = mem;
     st->a     = r;
     st->base  = im.base;
+    st->image = 1;
 
     Shell *c = shellcopy(sh, &st->a, st, 1);
     if (n->kind != N_SIMPLE) c->catchfatal = CATCH_LEVEL;

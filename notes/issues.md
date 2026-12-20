@@ -201,7 +201,9 @@ limits) and tools/ubhost.expect. Not yet fixed:
   escapes its region at offset 4128 to 0000015e00000000` on six exec
   specs, including 1024 and 1046. In this GCC 16.2 build that word is
   `Shell.rl[RL_SIGPENDING].err` and its padding, not a pointer. The
-  same batch passed in a fresh process.
+  same batch passed in a fresh process. On 2026-12-20 a full `t/exec`
+  run failed 11 specs (22 tests) this way at offset 4176, about one run
+  in three, with the HEAD build and the perf branch alike.
 - t/exec/634-coproc races, in bash as in ours: the first coprocess
   answers and exits at once, and if the shell reaps it before line 7's
   `read <&${COPROC[0]}` expands, COPROC is unset ("ambiguous

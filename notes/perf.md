@@ -274,6 +274,174 @@ per-feature gains more clearly.
 | b13 | 0.46 | 0.48 |
 | Sum | 10.20 | 9.05 |
 
+## Review of 2026-12-20: remaining candidates
+
+A sampling profile of HEAD (`-O2 -fno-omit-frame-pointer`, RIP plus RBP
+chain about once per ms, from a ctypes sampler outside the repository;
+frame pointers cost nothing measurable), subsystem reviews, and scratch
+prototypes timed against an unmodified build with the same flags.
+Ryzen 5500U (Zen 2, no FSRM).
+
+On this machine a file-system call on C: costs 100-150 us (an
+antivirus or filter driver), about 18 us on D:. b7 (77% of samples in
+CreateFileW for `$(<file)`) and file-test loops on C: measure that
+driver, not the shell; time file-system changes on D:.
+
+Profile shape: `simpleprep` + `expandwords` + `runsimple` take 15-30%
+of b9, p1, p3, p5 and b13; `memcpy` and `memset` take 84% of b2 (line 2);
+`revstr` takes 63% of p2; b11 is about half kernel directory listing;
+`bash -c` runs are almost all loader, child and teardown time.
+
+Items 1-5 below are implemented (`fixedspan`, `selfappend`, image-only
+slack clearing in `sclone`, `AO_ELEM`, `nullsink`). Element reads that
+keep declining, or name a variable that is no indexed array when
+compiled, stop using the bytecode, which kept b4 from paying twice.
+`bash-before.exe` (HEAD) vs `bash.exe`, both README `-O2`, `bench/run`,
+medians of three alternating rounds, all checksums equal:
+
+| Benchmark | Before | After |
+|---|---:|---:|
+| b1 | 0.80 | 0.77 |
+| b2 | 0.84 | 0.14 |
+| b3 | 0.74 | 0.73 |
+| b4 | 0.62 | 0.63 |
+| b5 | 0.16 | 0.16 |
+| b6 | 1.21 | 1.25 |
+| b7 | 1.29 | 1.10 |
+| b8 | 0.26 | 0.25 |
+| b9 | 0.96 | 1.06 |
+| b10 | 0.07 | 0.07 |
+| b11 | 0.57 | 0.59 |
+| b13 | 0.42 | 0.39 |
+| p1 | 0.66 | 0.68 |
+| p2 | 1.50 | 0.41 |
+| p3 | 0.30 | 0.30 |
+| p4 | 0.14 | 0.14 |
+| p5 | 0.42 | 0.41 |
+| p6 | 0.11 | 0.11 |
+| Sum | 11.07 | 9.19 |
+
+b9 measured 0.989 → 1.021 s in a separate seven-run comparison: none
+of the changed paths runs in its loops but `selfappend`'s early exit
+on each plain assignment (a few byte compares); a HEAD build with only
+an unused function inserted at the same place timed like HEAD. The
+other small differences are within the spread of the runs. A rerun
+with the fixtures in place (both builds fresh, medians of three
+alternating rounds) gave b9 0.93 → 0.94 s and the sum 10.26 → 8.45 s,
+with b2 0.83 → 0.13, p2 1.39 → 0.35 and b7 1.13 → 1.04.
+Targeted `-c` loops, min of three: 200k `: 2>/dev/null` 1.106 →
+0.177 s; 300k `((s+=a[i%6]))` 0.309 → 0.175 s; 50k `t="$t$i"` 0.770 →
+0.073 s.
+
+Items 1-5 below record the measurements and constraints behind the
+implemented changes; 6-9 are still open. Regression fixtures:
+t/exec/1207-1210 (specs from Git for Windows' bash 5.3.15; re-record
+them with `tools/record` when the oracle image is at hand).
+
+Candidates, best first (1-5 done):
+
+1. Prefix and suffix removal with a fixed-width pattern, or one with a
+   single star at the outer end (`${t%?????}`, `${t#??}`, `${t%*.c}`,
+   `${t##a*}`), tests the one candidate position instead of reversing
+   the string: `evalspan` (src/pattern.cpp:2320) builds `revstr`,
+   `revseq`, a context and a PosSet over all n positions for every
+   removal. Prototype `fixedspan`, called after `truelen` (2345) for the
+   four removal modes; double stars, groups, quirks, `bs` and
+   `bashmatchlen` disagreements fall through. p2 1.23 → 0.44 s (three
+   alternating runs); output identical on p2, b5 and edge scripts
+   (C and C.UTF-8, invalid UTF-8, quoted stars, extglob, nocasematch).
+   Follow-up: the same for fixed-width PF_FIRST (`${x/??/r}`).
+2. `t="$t..."` as an in-place append. b2 line 2 takes 0.80 s; the same
+   loop as `t+=$i` takes 0.08 s, which bounds the gain (about 9% of the
+   `bench/run` sum). A 20 KB list built the same way shows no difference,
+   so this matters only for long accumulations. When the value starts
+   with `$t` or `${t}` naming the target, expand the rest and use
+   setvar's `SV_APPEND` in-place path (src/vars.cpp:1525). Decline for
+   integer, case-converting, array, nameref, readonly, dynamic or hooked
+   variables, an unset target under `set -u`, xtrace, temporary
+   bindings and declaration builtins, and whenever the rest could assign
+   (`${t:=…}`, `$((t=…))`). The rest must not get tilde expansion at its
+   start: in `t=$t~` the tilde is literal.
+3. `sclone` (src/shell.cpp:253) zeroes the block's slack after the copy
+   for image cleanliness: up to half the block, on every assignment and
+   here-document body (src/exec.cpp:2006, 2046). Without it b2 took 896
+   → 790 ms (unconditional prototype; b3 and b4 unchanged). Only image
+   stores need it, and `Store.vproc` does not mark them: add a flag set
+   in `imagebuild` (src/proc.cpp:574-578). Before relying on it, run the
+   suites with the slack filled with 0x55 to find readers that expect a
+   zero byte after `len`, then the VOS audit with and without
+   `--fibers`.
+4. Array elements in the arithmetic bytecode: `acident`
+   (src/exec.cpp:641) declines on `[`, so every `a[i]` read in `(( ))`
+   runs `arith()` and a nested one for the subscript. Prototype `AO_ELEM`
+   (write-free subscripts; declines on assoc, nameref, dynamic,
+   negative, missing, empty and non-canonical elements): 300k reads
+   313 → 177 ms, b1 unchanged, outputs identical. b3 shows no gain: its
+   `a[i]=i` stores the text `i`, which each read evaluates as an
+   expression. Element writes (`((a[i]++))`, +0.65 us over `((k++))`)
+   would follow.
+5. `>/dev/null` opens, classifies and closes NUL on every use, about
+   4.9 us. A prototype with one persistent sink File, created in the
+   PK_NULL branch of the redirection open (src/exec.cpp:1982) for
+   write-only opens: 200k `: 2>/dev/null` 1.14 → 0.20 s. The prototype
+   uses a static; a real one needs per-Os storage for library hosts,
+   storage outside the store, clearing in `shellcopy(..., image=1)`, and
+   a check that File flags from the first open do not leak into later
+   ones.
+6. Per-command work in `simpleprep`, from the line profile of b9:
+   - `arrayvarbuiltin` (src/exec.cpp:4625) compares the command word
+     with ten names and then calls `tablebuiltin` again; a builtin flag
+     checked on the `b` already found would do.
+   - `tablebuiltin` (src/builtins.cpp:5555) binary-searches with the
+     out-of-line `compare`. A prototype with an inline byte compare took
+     b9 1078 → 1029 ms (min of five, noisy). A first-character or length
+     index would remove the search.
+   - The first word expands alone, then argv is rebuilt by pushing each
+     field of the rest (src/exec.cpp:4972, 4989-4991; about 1.5% of b9
+     on the push loop alone). Without assignment or array-reference
+     arguments, `b`, `asgn` and `refs` depend only on the word as
+     written, so all words could expand in one call.
+7. Plain `local NAME[=value]` takes the whole `declarelike` path
+   (src/builtins.cpp:983, `makelocal` at src/vars.cpp:1725): +0.30 us per
+   `local a` and +0.37 us per `local a=1`, against +0.03 us for a global
+   assignment. A single-name fast path that falls back for options,
+   readonly, nameref, arrays and temporary bindings.
+8. Native-mode `cd` (sh, ash, lash) runs `diskcase` (src/builtins.cpp:
+   2601, called at 2830), which enumerates every parent directory to
+   recover on-disk case: 530-635 us per `cd C:/Windows/System32` against
+   about 160 us in MSYS mode (round-1 measurement, not re-checked). Look
+   up each component with FindFirstFileExW on the exact name, or call
+   GetFinalPathNameByHandleW once.
+9. Small: a hashed command's spawn still stats the program in `locate`
+   (src/spawn.cpp:636) because `commandpath` (src/exec.cpp:2719) does
+   not fill `hit` on a hash hit (one 100-130 us file call per spawn
+   here, about 1%); a cold PE is opened twice, by `plt_stat` and then
+   `sniff`; `$1` inside `$(( ))` takes the general expander (0.16 us,
+   no b9 gain); `simpleexpand` clones every field (src/expand.cpp:3417,
+   about 1% of b9, needs a lifetime audit first).
+
+Measured and not worth doing:
+
+- 33-128 byte `memcpy`/`memset` with 16-byte overlapping stores: 8-30 ns
+  faster per call in a microbenchmark, but no gain on b2, b3, b4 or b9
+  (prototype, no self-calls in the disassembly).
+- Allowing two writes in the arithmetic bytecode: declining costs about
+  0.2 us (`((k++, j++))` 201 ms vs 142 ms per 300k), not the 2-3 us
+  estimated, and relaxing it brings back the double-apply hazard.
+- Dropping the MSYS `.exe` retry for missing files: t/msys/040-exe-suffix
+  requires `[ -f /usr/bin/ls ]` to succeed with only `ls.exe`.
+- Reusing a variable snapshot across pipeline stages: each stage still
+  needs its own copy; avoiding that is m8's rejected copy-on-write.
+- Removing `envexes` probes: 300 alternating launches showed no gain,
+  as the no-cache comment expects.
+- `-O3` and `-march=x86-64-v3`: within the 20% run-to-run spread. PGO
+  needs libgcov, which needs stdio; LTO adds nothing to a unity build.
+- `bigshl` in b13 is float formatting only; `glibclen` in b5 is about
+  0.04 s in all.
+- Startup: bash.exe imports only KERNEL32 (nothing to delay-load), the
+  helper thread starts lazily, exit is ExitProcess. Loader time was not
+  visible to the sampler and remains unmeasured.
+
 ## Where the time goes
 
 The targets are bash.exe on Windows x64: startup, `bash.exe -c` latency
