@@ -591,9 +591,11 @@ enum : u8 {
     AO_JZPOP,
     AO_JMP,
     AO_BOOL,
+    AO_ELEM,
 };
 
 struct ArithComp {
+    Shell      *sh;
     ArithCache *out;
     u8         *p;
     u8         *end;
@@ -638,10 +640,24 @@ static b32 acident(ArithComp *c, Str *name)
     if (s >= c->end || !arithvarstart(*s)) return 0;
     u8 *e = s + 1;
     while (e < c->end && arithnumchar(*e)) e++;
-    if (e < c->end && *e == '[') { c->ok = 0; return 0; }
+    if (e < c->end && *e == '[') return 0;  // an element: see accomp_primary
     c->p  = e;
     *name = span(s, e);
     return 1;
+}
+
+// Does an assignment operator, or ++ or --, start at p?
+static b32 acwrites(u8 *p, u8 *end)
+{
+    if (p+1<end && (p[0]=='+' || p[0]=='-') && p[1]==p[0]) return 1;
+    if (p<end && p[0]=='=') return p+1>=end || p[1]!='=';
+    if (p+1<end && p[1]=='=') {
+        switch (p[0]) {
+        case '+': case '-': case '*': case '/': case '%': case '&': case '^': case '|':
+            return 1;
+        }
+    }
+    return p+2<end && p[2]=='=' && p[1]==p[0] && (p[0]=='<' || p[0]=='>');
 }
 
 static void accomp_comma(ArithComp *c);
@@ -683,6 +699,38 @@ static void accomp_primary(ArithComp *c)
         acemit(c, AO_PUSH, 0, 0, v);
     } else if (arithvarstart(ch)) {
         Str name = {};
+        u8 *ns = c->p;
+        u8 *ne = ns + 1;
+        while (ne < c->end && arithnumchar(*ne)) ne++;
+        if (ne < c->end && *ne == '[') {
+            // An element read, name[sub]: the subscript first, without
+            // writes, then the element. Writes to an element decline,
+            // and so does a name that is no indexed array now, which
+            // would only decline as it runs.
+            Str     an  = span(ns, ne);
+            Var    *av  = findvarhash(c->sh, an, hash(an));
+            Value  *val = av ? av->top : 0;
+            if (!val || val->dyn || !(val->attrs & V_ARRAY) || (val->attrs & (V_ASSOC|V_NAMEREF))) {
+                c->ok = 0;
+                c->depth--;
+                return;
+            }
+            i32 nw = c->nwrites;
+            c->p = ne + 1;
+            accomp_assign(c);
+            acskip(c);
+            if (!c->ok || c->p>=c->end || *c->p!=']' || c->nwrites!=nw) {
+                c->ok = 0;
+                c->depth--;
+                return;
+            }
+            c->p++;
+            acskip(c);
+            if (acwrites(c->p, c->end)) { c->ok = 0; c->depth--; return; }
+            acemit(c, AO_ELEM, acvar(c, an));
+            c->depth--;
+            return;
+        }
         if (!acident(c, &name)) { c->ok = 0; c->depth--; return; }
         acskip(c);
         u8 slot = acvar(c, name);
@@ -1048,6 +1096,7 @@ static b32 arithfast(Shell *sh, Str expr, i64 *out)
         e->ninst = 0;
         e->nvars = 0;
         ArithComp comp = {};
+        comp.sh  = sh;
         comp.out = e;
         comp.p   = e->expr;
         comp.end = e->expr + e->len;
@@ -1060,7 +1109,8 @@ static b32 arithfast(Shell *sh, Str expr, i64 *out)
                      (e->ninst == 1 ||
                       e->inst[e->ninst-1].op == AO_STORE ||
                       e->inst[e->ninst-1].op == AO_OPASSIGN)));
-        e->valid = safe ? 1 : 2;
+        e->valid  = safe ? 1 : 2;
+        e->misses = 0;
     }
     if (e->valid != 1) return 0;
 
@@ -1155,6 +1205,29 @@ static b32 arithfast(Shell *sh, Str expr, i64 *out)
         case AO_BOOL:
             stk[sp-1] = stk[sp-1] != 0;
             break;
+        case AO_ELEM: {
+            // Only a set element of an indexed array holding a canonical
+            // integer: arith() evaluates anything else as an expression,
+            // counts negative indices from the end, and reports unset ones.
+            ArithVar vr  = e->vars[ins.slot];
+            i64      idx = stk[sp-1];
+            Var     *v   = findvarhash(sh, vr.name, vr.hash);
+            Value   *val = v ? v->top : 0;
+            // An expression that keeps declining, such as one reading an
+            // associative array, stops trying: its bytecode would only
+            // run before arith() each time.
+            Str *el  = 0;
+            i64  num = 0;
+            if (val && !val->dyn && val->arr && idx>=0 &&
+                    !(val->attrs & (V_NAMEREF|V_ASSOC)) && (val->attrs & V_ARRAY)) {
+                el = aget(val->arr, idx);
+            }
+            if (!el || !el->len || !parsecani64(*el, &num)) {
+                if (++e->misses >= 4) e->valid = 2;
+                return 0;
+            }
+            stk[sp-1] = num;
+        } break;
         default:
             return 0;
         }
@@ -1974,6 +2047,31 @@ static i32 createflags(Shell *sh)
     return sh->umaskmod ? OF_EXACT : 0;
 }
 
+// The File that every write-only open of /dev/null shares, opened once
+// and never closed: opening, classifying and closing a NUL handle costs
+// more than many a builtin's whole run. It lives with the scheduler,
+// outside every store, so that neither a subshell's rollback nor a
+// vproc's end can free it, and its own reference keeps it open. Vprocs
+// and images copy it like any other File. Since it is never closed, the
+// write-error fields builtins leave on it go unread, and it records no
+// open flags but OF_WRITE. Null if NUL cannot be opened, which the
+// caller's own open then reports.
+static File *nullsink(Shell *sh, Arena *a)
+{
+    Sched *s = sh->sched;
+    if (!s->nullsink) {
+        Opened o = os_open(sh->os, *a, "//./NUL", OF_WRITE|W_REDIRECT, 0);
+        if (o.err) return 0;
+        File *f  = alloc<File>(&s->a);
+        f->kind  = F_OS;
+        f->flags = OF_WRITE;
+        f->refs  = 1;
+        f->h     = o.h;
+        s->nullsink = f;
+    }
+    return s->nullsink;
+}
+
 // openfile in the Windows modes, where the shell resolves the virtual
 // files: /dev/fd/N and /proc/self/fd/N are its own descriptors, /dev/tty
 // the console, and the /proc files it knows are text.
@@ -1982,6 +2080,15 @@ static File *openwin(Shell *sh, Arena *a, Str name, i32 flags)
     PathRes r    = resolve(sh, a, name);
     Str     path = r.native;
     i32     err  = 0;
+    if constexpr (!LIBMODE) {
+        if (r.ok && r.kind==PK_NULL && (flags&(OF_READ|OF_WRITE|OF_EXCL))==OF_WRITE) {
+            File *f = nullsink(sh, a);
+            if (f) {
+                f->refs++;
+                return f;
+            }
+        }
+    }
     if (!r.ok) {
         err = r.kind==PK_DEV ? E_NOTDIR : E_NOENT;
     } else if (r.kind == PK_FD) {
@@ -4333,6 +4440,82 @@ static Str tempvalue(Shell *sh, Arena *a, Assign as)
     return assignedvalue(sh, a, attrs, old, as.value, SV_APPEND);
 }
 
+// NAME="$NAME..." (or $NAME..., ${NAME}...) as NAME+="...", which can
+// fill the unused end of NAME's block in place, where the plain form
+// copies the whole value twice: a loop that builds a string this way is
+// quadratic. The rest of the word may hold only text, double quotes and
+// plain parameters, which assign nothing and so cannot change NAME
+// before it is read, and must not start with a tilde, which would then
+// expand. NAME must be set, without attributes that make += differ
+// from concatenation (-i, -l, -u, -c), and need nothing the general
+// path decides: not readonly, an array, a nameref, dynamic, hooked or a
+// temporary binding. Otherwise, or under xtrace, which shows the whole
+// value, return false for splitassign.
+static b32 selfappend(Shell *sh, Arena *a, Str text, Assign *out)
+{
+    iz eq = 0;  // NAME=, not NAME+= or NAME[sub]=
+    while (eq<text.len && identchar(text[eq])) eq++;
+    if (!eq || eq>=text.len || text[eq]!='=') return 0;
+    Str name  = takehead(text, eq);
+    Str value = cuthead(text, eq+1);
+    b32 dq    = value.len && value[0]=='"';
+    iz  i     = dq;
+    if (i+1>=value.len || value[i]!='$') return 0;
+    i++;
+    b32 brace = value[i]=='{';
+    i += brace;
+    if (cuthead(value, i).len<name.len || span(value.data+i, value.data+i+name.len)!=name) {
+        return 0;
+    }
+    i += name.len;
+    if (brace) {
+        if (i>=value.len || value[i]!='}') return 0;
+        i++;
+    } else if (i<value.len && identchar(value[i])) {
+        return 0;
+    }
+
+    Str rest = cuthead(value, i);
+    b32 q    = dq;
+    if (!q && rest.len && rest[0]=='~') return 0;
+    for (iz j = 0; j < rest.len; j++) {
+        u8 c = rest[j];
+        if (c=='"') {
+            q = !q;
+        } else if (c=='\\' || c=='\'' || c=='`') {
+            return 0;
+        } else if (c=='$') {
+            u8 d = j+1<rest.len ? rest[j+1] : 0;
+            if (identstart(d)) {
+                for (j++; j+1<rest.len && identchar(rest[j+1]); j++) {}
+            } else if (d=='{') {
+                iz k = j + 2;
+                if (k>=rest.len || !identstart(rest[k])) return 0;
+                while (k<rest.len && identchar(rest[k])) k++;
+                if (k>=rest.len || rest[k]!='}') return 0;
+                j = k;
+            } else if (digit(d) || d=='?' || d=='#' || d=='$' || d=='!' || d=='-') {
+                j++;
+            } else {
+                return 0;
+            }
+        }
+    }
+    if (q) return 0;
+
+    Value *v = rawlookup(sh, name);
+    u32 deny = V_READONLY|V_INTEGER|V_LOWER|V_UPPER|V_CAPITAL|V_NAMEREF|
+               V_ARRAY|V_ASSOC|V_TEMP|V_NOASSIGN|V_EMPTYREF;
+    if (!valisset(v) || v->dyn || v->arr || (v->attrs & deny) || hasvarhook(name)) {
+        return 0;
+    }
+    if (dq) rest = concat(a, Str("\""), rest);
+    out->name   = name;
+    out->value  = expandstring(sh, a, rest, XC_ASSIGN);
+    out->append = 1;
+    return 1;
+}
+
 // Perform the assignments of a command with no command word, each
 // traced just before it happens. Returns false if one failed.
 static b32 doassignments(Shell *sh, Arena *a, Word *w, iz n)
@@ -4361,7 +4544,10 @@ static b32 doassignments(Shell *sh, Arena *a, Word *w, iz n)
             }
             continue;
         }
-        Assign as = splitassign(sh, a, w->text);
+        Assign as = {};
+        if (sh->opt[O_XTRACE] || !selfappend(sh, a, w->text, &as)) {
+            as = splitassign(sh, a, w->text);
+        }
         if (sh->opt[O_XTRACE]) {
             traceassign(sh, *a, as.name, as.append, as.value);
         }
