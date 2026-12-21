@@ -634,6 +634,7 @@ struct Os {
     NtQueryInformationProcessFn queryproc;  // ntdll, likewise
     Str  exe;  // this program, for self-spawning (os_spawn with an image)
     b32  (__stdcall *cancelsync)(uz);    // CancelSynchronousIo, Vista
+    b32  (__stdcall *setfileinfo)(uz, i32, void *, i32);  // Vista
     // RtlGenRandom (XP), from advapi32 when entropy is first wanted, so
     // that shells that never ask do not load it
     u8   (__stdcall *genrandom)(void *, u32);
@@ -3148,12 +3149,68 @@ static i32 plt_unlink(Os *os, Arena scratch, Str path)
     return DeleteFileW(w.data) ? 0 : errnum(GetLastError());
 }
 
+// Rename a file with POSIX semantics (Windows 10 1607, NTFS): the
+// target is replaced even while another program holds it open with
+// FILE_SHARE_DELETE, where MoveFileExW gets ERROR_ACCESS_DENIED. Takes
+// files only: a directory would also replace an empty directory, which
+// MoveFileExW refuses. Returns 0 if not done, for MoveFileExW to try,
+// so that older systems and file systems keep its behaviour and errors.
+static b32 posixrename(Os *os, Arena scratch, Str16 from, Str16 to)
+{
+    if (!os->setfileinfo) return 0;
+    // An absolute Win32 path in the NT form NtSetInformationFile takes
+    c16 const *s = to.data;
+    Str16 tail = to;
+    Str16 head = {};
+    if (to.len>=4 && s[0]=='\\' && s[1]=='\\' && (s[2]=='?' || s[2]=='.') && s[3]=='\\') {
+        tail = {to.data+4, to.len-4};
+        head = {(c16 *)u"\\??\\", 4};
+    } else if (to.len>=2 && s[0]=='\\' && s[1]=='\\') {
+        tail = {to.data+2, to.len-2};
+        head = {(c16 *)u"\\??\\UNC\\", 8};
+    } else if (to.len>=3 && s[1]==':' && s[2]=='\\') {
+        head = {(c16 *)u"\\??\\", 4};
+    } else {
+        return 0;
+    }
+
+    enum {
+        DELETE_ACCESS = 0x10000, SYNCHRONIZE_ACCESS = 0x100000,
+        FileRenameInfoEx = 22,
+        RENAME_REPLACE_IF_EXISTS = 1, RENAME_POSIX_SEMANTICS = 2,
+    };
+    struct RenameInfo {
+        u32 flags;
+        uz  root;
+        u32 len;   // bytes
+        c16 name[1];
+    };
+    iz    nlen = head.len + tail.len;
+    iz    size = (iz)__builtin_offsetof(RenameInfo, name) + (nlen+1)*(iz)sizeof(c16);
+    RenameInfo *ri = (RenameInfo *)allocraw<u64>(&scratch, (size+7)/8);
+    ri->flags = RENAME_REPLACE_IF_EXISTS | RENAME_POSIX_SEMANTICS;
+    ri->root  = 0;
+    ri->len   = (u32)(nlen * (iz)sizeof(c16));
+    copybytes((u8 *)ri->name, (u8 *)head.data, head.len*(iz)sizeof(c16));
+    copybytes((u8 *)(ri->name+head.len), (u8 *)tail.data, tail.len*(iz)sizeof(c16));
+    ri->name[nlen] = 0;
+
+    // No FILE_FLAG_BACKUP_SEMANTICS: a directory fails to open
+    uz h = CreateFileW(from.data, DELETE_ACCESS|SYNCHRONIZE_ACCESS, FILE_SHARE_ALL,
+                       0, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, 0);
+    if (h == BADHANDLE) return 0;
+    b32 ok = os->setfileinfo(h, FileRenameInfoEx, ri, (i32)size);
+    CloseHandle(h);
+    return ok;
+}
+
 static i32 plt_rename(Os *os, Arena scratch, Str from, Str to)
 {
     flushw(os);
     enum { MOVEFILE_REPLACE_EXISTING = 1 };
     Str16 f = widepath(&scratch, from);
     Str16 t = widepath(&scratch, to);
+    if (posixrename(os, scratch, f, t)) return 0;
     return MoveFileExW(f.data, t.data, MOVEFILE_REPLACE_EXISTING) ? 0 : errnum(GetLastError());
 }
 
@@ -5193,6 +5250,8 @@ static void dynamics(Os *os)
     os->freq       = freq;
     os->youngticks = freq / 10;
     os->cancelsync = (b32 (__stdcall *)(uz))dynamic(u"kernel32.dll", "CancelSynchronousIo");
+    os->setfileinfo = (b32 (__stdcall *)(uz, i32, void *, i32))
+        dynamic(u"kernel32.dll", "SetFileInformationByHandle");
     if constexpr (LIBMODE) {
         os->nestedjobs = !!precise;
         os->attrinit   = (b32 (__stdcall *)(void *, i32, i32, iz *))

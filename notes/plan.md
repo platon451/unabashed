@@ -238,6 +238,7 @@ Research and design reports (about 440 KB, our own summaries with bash source li
   - Busybox applets are preferred: busybox.exe is spawned directly with argv[0] set, bypassing the alias stubs, and `BB_OVERRIDE_APPLETS` is honoured. Hot NOFORK applets may later run in-process.
   - VT output mode is enabled at startup.
 - **Both modes:**
+  - `os_rename` replaces a file with POSIX semantics where the system supports it (Windows 10 1607+, NTFS), so a target held open with FILE_SHARE_DELETE is replaced; otherwise, and for directories, MoveFileExW. Windows 11's DeleteFileW already deletes with POSIX semantics.
   - Inputs `C:/`, `C:\` and `//srv/share` are accepted.
   - CRLF is tolerated: in msys mode as above, in native mode as busybox does it.
   - `2>nul` is the device.
