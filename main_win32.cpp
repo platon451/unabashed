@@ -275,6 +275,14 @@ extern "C" void mainCRTStartup()
         info.std[i]      = h;
         info.stdflags[i] = h==BADHANDLE ? 0 : handleaccesskind(&os, h, kind);
     }
+    // Not in a background image: its parent shell did it at its start
+    if (!info.image.base) {
+        uz outs[2] = {BADHANDLE, BADHANDLE};
+        for (i32 i = 1; i < 3; i++) {
+            outs[i-1] = gkind[i]==K_CONOUT ? info.std[i] : BADHANDLE;
+        }
+        convt(outs, 2);
+    }
     // Descriptors above 2 from a CRT parent (busybox, ourselves) in the
     // lpReserved2 blob, at this image's width: real handles of a known
     // type only, made the shell's own (not inheritable, registered), a

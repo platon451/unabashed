@@ -3764,6 +3764,26 @@ static void ttyabandon(Os *os)
     SetConsoleMode(os->ttyout, os->ttyoutmode);
 }
 
+// Put the consoles of the standard outputs in VT mode (Windows 10), so
+// that escapes in the shell's output and its children's are the
+// console's own, not vtcon's emulation, as Windows Terminal already
+// has it. A console that refuses (XP, 7, a legacy console) stays as it
+// was, and the shell's writes keep going through vtcon. The mode stays
+// on at exit, as cmd.exe leaves it: a program that outlives the shell,
+// or another shell on the console, may still be writing escapes, and
+// a shell of ours asks only once whether its console takes them
+// (fileistty). The executable only: a library host owns its console.
+static void convt(uz const *hs, i32 n)
+{
+    for (i32 i = 0; i < n; i++) {
+        i32 mode = 0;
+        if (hs[i]==BADHANDLE || !GetConsoleMode(hs[i], &mode) || (mode & CM_VT_OUTPUT)) {
+            continue;
+        }
+        SetConsoleMode(hs[i], mode | CM_PROCESSED_OUTPUT | CM_WRAP_AT_EOL | CM_VT_OUTPUT);
+    }
+}
+
 static Tty plt_tty(Os *os, Handle in, Handle out, i32 how)
 {
     flushw(os);

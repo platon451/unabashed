@@ -236,8 +236,8 @@ Research and design reports (about 440 KB, our own summaries with bash source li
   - Startup files: `<sysdrive>/etc/profile`, `<exe>/../etc/profile`, `~/.profile`, with no chdir on login.
   - The `cmd //c` hack is kept.
   - Busybox applets are preferred: busybox.exe is spawned directly with argv[0] set, bypassing the alias stubs, and `BB_OVERRIDE_APPLETS` is honoured. Hot NOFORK applets may later run in-process.
-  - VT output mode is enabled at startup.
 - **Both modes:**
+  - The executable enables VT output mode at startup on the consoles of stdout and stderr (`convt`, src/win32.cpp; not in background images or the library) and leaves it on at exit, since programs that outlive the shell may still write escapes. A console that refuses (XP, 7) keeps `vtcon`.
   - `os_rename` replaces a file with POSIX semantics where the system supports it (Windows 10 1607+, NTFS), so a target held open with FILE_SHARE_DELETE is replaced; otherwise, and for directories, MoveFileExW. Windows 11's DeleteFileW already deletes with POSIX semantics.
   - Inputs `C:/`, `C:\` and `//srv/share` are accepted.
   - CRLF is tolerated: in msys mode as above, in native mode as busybox does it.

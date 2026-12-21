@@ -3112,10 +3112,19 @@ When the console refuses, as on Windows XP and 7, a legacy console, or
 any console whose mode cannot be changed, the editor draws through
 its own emulator with console functions instead.
 The choice depends on the console, not on the Windows version.
-After each line the editor restores the console's modes, so programs
-run with the console as the shell found it.
+After each line the editor restores the console's modes as they were
+before it.
 .PP
-The same emulator also interprets the shell's own output to a console
+When its standard output or standard error is a console, the shell
+asks that console at startup to interpret escape sequences, so that
+the console draws those in the shell's own output and in the output of
+the programs it runs.
+It leaves the console so when it exits, as
+.B cmd.exe
+does, since a program that is still running may be writing them.
+A console that refuses stays as it was.
+.PP
+The editor's emulator also interprets the shell's own output to a console
 whose output mode lacked escape sequence processing when the shell
 first wrote to it: prompts, error messages, and the output of builtins
 such as
