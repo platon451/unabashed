@@ -360,6 +360,20 @@ console, so that the programs it starts get consoles of their own. The
 status is PROGRAM's, 124 if it outlives SECS (default 30) and is
 killed, 125 on an error.
 
+## conmode (Windows)
+
+`conmode.cpp` shows the output mode of its console, so that tests can
+tell which mode the shell left it in. It is CRT-free and XP-capable:
+
+    cc -nostartfiles -o conmode.exe tools/conmode.cpp
+    conmode [MODE]
+
+It prints the mode of the console's active screen buffer (`CONOUT$`)
+in hex, after setting it to MODE (hex) if given: `3` is processed
+output that wraps, `7` the same with escape sequences interpreted. The
+status is 0, or 125 with no console, a bad MODE or one the console
+refuses, as consoles before Windows 10 refuse `7`.
+
 ## Windows integration tests (t/win32)
 
     t/win32/run [-s SHELL] [-x] [-u] WORKDIR [TEST.sh...]
@@ -367,9 +381,9 @@ killed, 125 on an error.
 Curated scripts only, never generated ones, on the real file system and
 processes, each run by the shell under test (default `unabashed.exe`)
 inside `sandbox` in `WORKDIR/NAME`, which must be outside the
-repository (use the scratchpad). `sandbox.exe`, `conrun.exe` and
-`stdrun.exe` are built into `WORKDIR/bin` from `tools/`, where tests
-find them as `$BIN`. Output and errors are merged,
+repository (use the scratchpad). `sandbox.exe`, `conrun.exe`,
+`stdrun.exe` and `conmode.exe` are built into `WORKDIR/bin` from
+`tools/`, where tests find them as `$BIN`. Output and errors are merged,
 `status N` appended, and compared with `NAME.out` (`-u` rewrites the
 expected outputs; check them by hand). `-x` runs every test a second
 time with `UNABASHED_XPIO=1`, which makes the Win32 layer take its XP

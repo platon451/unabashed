@@ -75,6 +75,13 @@ Found while writing unabashed.1 (2026-11-08), not yet fixed:
   mode drop it at import).
 - A shell that dies of SIGINT exits 0xC000013A, so a parent that keeps
   only the low byte sees 58, not 130 (Git Bash maps the code to 130).
+- The executable turns on VT output for the consoles of its stdout and
+  stderr at startup and leaves it on at exit, as cmd.exe does (`convt`,
+  src/win32.cpp), so its parent gets the console back in VT mode.
+  Restoring the old mode at exit took VT away from whatever still wrote
+  to the console: a background job or a shell beside it in a pipeline
+  that had written before went on with raw escapes (`File.tty` is
+  asked once), as did a program that had turned VT on for itself.
 
 
 ## Found by tools/diffuzz
