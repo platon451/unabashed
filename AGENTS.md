@@ -33,6 +33,7 @@ sh bench/run "$PWD/bash-before.exe" "$PWD/bash.exe"
 
 - Use absolute paths: the runner changes directories. It checks combined stdout/stderr checksums, then times each shell once in seconds. It only warns on mismatches. Resolve differences and check for failures before trusting times. Repeat close results and report before/after medians.
 - Default `b1`–`b13` require Bash. Prefix the command with e.g. `BENCH='b5 b6 b11'` for patterns, reads and globbing. Windows `b12` is dominated by `cat` launches; use `p6` to isolate builtin work. Use `BENCH='p1 p2 p3 p4 p5 p6'` for comparisons with POSIX shells such as BusyBox `sh`.
+- `b16` (missing commands), `b17` (configure's small programs) and `b18` (array ends) also run on request. A shell without a console, as agents start it, is a case of its own: measure it with `bench/bash_bench.py --console none`.
 - For completion startup, set `BENCH=b14` and `BASH_COMPLETION` to the absolute path of an external bash-completion checkout's `bash_completion` file.
 
 ### Startup and short commands
