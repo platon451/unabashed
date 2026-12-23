@@ -470,8 +470,14 @@ static i32 appletrun(Shell *sh, Arena a, Applet *p, Str root)
         if (input == FT_NONE) return -1;
         File *f = sh->fds->fd[0];
         if (p->kind == AP_HEAD) {
-            // Of a longer pipe some would be left, how much differs
+            // Of a longer pipe some would be left, how much differs, and
+            // from one still written how much depends on who is faster:
+            // only as the last to read it, a pipeline stage's program
             if (f->kind==F_MEM && input==FT_PIPE && f->mem.len-f->pos>1024) return -1;
+            if (f->kind!=F_MEM && input==FT_PIPE &&
+                    !(sh->attail && f->stage==sh->subshell && f->stage)) {
+                return -1;
+            }
             if (p->bytes && input==FT_FILE && !p->cygwin) return -1;
         }
         if (p->kind==AP_WC && p->bytes && input==FT_FILE) {

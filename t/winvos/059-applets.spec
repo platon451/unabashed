@@ -1,4 +1,4 @@
-== stdout 387
+== stdout 415
 == done here
 one
 two
@@ -29,7 +29,14 @@ two
 three
 3
 14
+one
+one
+one
 == started
+one
+one
+one
+one
      1	one
 status 1
 one
@@ -62,7 +69,7 @@ cat is hashed (/usr/bin/cat)
 file
 alias f
 
-== stderr 1327
+== stderr 1781
 unabashed: cat: in-process
 unabashed: cat: in-process
 unabashed: cat: in-process
@@ -89,6 +96,23 @@ unabashed: cat: in-process
 unabashed: wc: in-process
 unabashed: cat: in-process
 unabashed: wc: in-process
+unabashed: cat: in-process
+unabashed: cat: in-process
+unabashed: head: in-process
+unabashed: cat: in-process
+unabashed: head: in-process
+unabashed: cat: in-process
+unabashed: head: in-process
+unabashed: cat: in-process
+unabashed: cat: in-process
+unabashed: head: started
+unabashed: cat: in-process
+unabashed: cat: in-process
+unabashed: head: started
+unabashed: cat: in-process
+unabashed: head: started
+unabashed: cat: in-process
+unabashed: head: started
 unabashed: cat: started
 unabashed: head: in-process
 unabashed: cat: started
@@ -110,7 +134,7 @@ unabashed: cat: started
 cat: write error: Bad file descriptor
 unabashed: cat: in-process
 
-== merged 1714
+== merged 2196
 == done here
 unabashed: cat: in-process
 one
@@ -167,7 +191,31 @@ unabashed: wc: in-process
 14
 unabashed: cat: in-process
 unabashed: wc: in-process
+one
+unabashed: cat: in-process
+unabashed: cat: in-process
+unabashed: head: in-process
+one
+unabashed: cat: in-process
+unabashed: head: in-process
+one
+unabashed: cat: in-process
+unabashed: head: in-process
 == started
+one
+unabashed: cat: in-process
+unabashed: cat: in-process
+unabashed: head: started
+one
+unabashed: cat: in-process
+unabashed: cat: in-process
+unabashed: head: started
+one
+unabashed: cat: in-process
+unabashed: head: started
+one
+unabashed: cat: in-process
+unabashed: head: started
      1	one
 unabashed: cat: started
 unabashed: head: in-process

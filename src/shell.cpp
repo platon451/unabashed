@@ -378,6 +378,8 @@ struct File {
     i32    tty;      // F_OS: isatty, cached by fileistty (0 unknown,
                      // 1 no, 2 yes, 3 a console without VT, Windows)
     i32    seek;     // F_OS: seekable, cached by fileseekable (0 unknown)
+    i32    stage;    // a pipeline's read end: the level of the subshell that
+                     // is the stage reading it, else 0
     Handle h;        // F_OS
     Buf   *cap;      // F_CAPTURE: command substitution output
     Str    mem;      // F_MEM: here-document or pipeline text
