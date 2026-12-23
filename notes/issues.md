@@ -757,6 +757,13 @@ Moved from M5a: limits of the test tiers, not of the shell.
   (more stay /dev/fd/N); a grandchild still reading a bridge's path
   after its program has exited is cut off, as the procsub's descriptor
   closes with the command. (m5a.md step 8, M9 step 5)
+- **Accepted: some programs run in-process.** cat, head, wc, basename,
+  dirname, rm, mkdir and touch in their plain forms are done by the
+  shell where PATH leads to an MSYS2 program or w64devkit's busybox
+  (applets.cpp). They have no process: `times` and `time` count them as
+  the shell's own time, and a process monitor does not see them. An INT
+  trap, job control, `&` and terminals get the real program.
+  UNABASHED_APPLETS=0 turns this off. (perf.md)
 - **Accepted: programs share a hidden console.** A shell started without
   a console gives its native programs one between them (Windows 11
   24H2), so a console mode or code page one of them sets, and a Ctrl-C it

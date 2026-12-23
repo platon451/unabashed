@@ -4308,7 +4308,7 @@ static VNode *vcreatable(Vos *v, Arena *a, Str path, VResolved *r, i32 *err)
     return 0;
 }
 
-static i32 os_mkdir(Os *os, Arena scratch, Str path, i32 mode)
+static i32 vos_mkdir(Os *os, Arena scratch, Str path, i32 mode)
 {
     Vos      *v = osvos(os);
     vmutate(v);
@@ -4449,7 +4449,7 @@ static i32 os_chmod(Os *os, Arena scratch, Str path, i32 mode)
     return 0;
 }
 
-static i32 os_utime(Os *os, Arena scratch, Str path, i64 mtime)
+static i32 vos_utime(Os *os, Arena scratch, Str path, i64 mtime)
 {
     Vos      *v = osvos(os);
     vmutate(v);
@@ -4538,6 +4538,8 @@ static OsVtable const vosvtable = {
     .ready      = vos_ready,
     .monotime   = vos_monotime,
     .access     = vos_access,
+    .mkdir      = vos_mkdir,
+    .utime      = vos_utime,
 };
 
 static OsIds os_ids(Os *)

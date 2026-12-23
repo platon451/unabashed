@@ -284,6 +284,7 @@ W32(void *, MapViewOfFile(uz, i32, i32, i32, iz));
 W32(b32,    UnmapViewOfFile(void *));
 W32(uz,     OpenEventW(i32, b32, c16 *));
 W32(uz,     CreateThread(uz, uz, u32 (__stdcall *)(void *), void *, i32, i32 *));
+W32(b32,    CreateDirectoryW(c16 *, uz));
 W32(uz,     CreateFileW(c16 *, i32, i32, uz, i32, i32, uz));
 W32(uz,     CreateNamedPipeW(c16 *, i32, i32, i32, i32, i32, i32, uz));
 W32(b32,    ConnectNamedPipe(uz, uz));
@@ -354,6 +355,7 @@ W32(b32,    SetInformationJobObject(uz, i32, void *, i32));
 W32(b32,    UnregisterWaitEx(uz, uz));
 W32(b32,    SetEndOfFile(uz));
 W32(b32,    SetFilePointerEx(uz, i64, i64 *, i32));
+W32(b32,    SetFileTime(uz, Filetime *, Filetime *, Filetime *));
 W32(b32,    SetHandleInformation(uz, i32, i32));
 W32(uz,     OpenProcess(i32, b32, i32));
 W32(b32,    IsProcessInJob(uz, uz, b32 *));
@@ -3153,6 +3155,28 @@ static i32 plt_unlink(Os *os, Arena scratch, Str path)
     return DeleteFileW(w.data) ? 0 : errnum(GetLastError());
 }
 
+static i32 plt_mkdir(Os *os, Arena scratch, Str path, i32)
+{
+    flushw(os);
+    Str16 w = widepath(&scratch, path);
+    return CreateDirectoryW(w.data, 0) ? 0 : errnum(GetLastError());
+}
+
+static i32 plt_utime(Os *os, Arena scratch, Str path, i64 mtime)
+{
+    flushw(os);
+    enum { FILE_WRITE_ATTRIBUTES = 0x100 };
+    Str16 w = widepath(&scratch, path);
+    uz h = CreateFileW(w.data, FILE_WRITE_ATTRIBUTES, FILE_SHARE_ALL, 0,
+                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
+    if (h == INVALID_HANDLE_VALUE) return errnum(GetLastError());
+    u64      t  = (u64)(mtime/100 + 116444736000000000);  // as unixns
+    Filetime ft = {(u32)t, (u32)(t>>32)};
+    i32 err = SetFileTime(h, 0, &ft, &ft) ? 0 : errnum(GetLastError());
+    CloseHandle(h);
+    return err;
+}
+
 // Rename a file with POSIX semantics (Windows 10 1607, NTFS): the
 // target is replaced even while another program holds it open with
 // FILE_SHARE_DELETE, where MoveFileExW gets ERROR_ACCESS_DENIED. Takes
@@ -5434,5 +5458,7 @@ static constexpr OsVtable pltvtable = {
     .ready      = plt_ready,
     .monotime   = plt_monotime,
     .access     = plt_access,
+    .mkdir      = plt_mkdir,
+    .utime      = plt_utime,
 };
 

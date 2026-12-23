@@ -421,6 +421,12 @@ static i32     os_unlink(Os *, Arena scratch, Str path);
 // Rename a file by absolute paths, replacing any file at to: an error,
 // or 0.
 static i32     os_rename(Os *, Arena scratch, Str from, Str to);
+// Make a directory by absolute path, its mode less the umask where there
+// are modes: an error (E_EXIST for anything there), or 0.
+static i32     os_mkdir(Os *, Arena scratch, Str path, i32 mode);
+// Set a file's access and modification times, in ns since the epoch,
+// following links: an error, or 0.
+static i32     os_utime(Os *, Arena scratch, Str path, i64 mtime);
 // A second handle to the same open file.
 static Handle  os_dup(Os *, Handle);
 static OsPipe  os_pipe(Os *);
@@ -668,7 +674,7 @@ static void    lib_traceend(Os *, Arena, void *key, i32 status, b32 retracted);
 // An embedder may likewise fill its own, or copy one and replace
 // entries to hook or filter them.
 // The fibers, os_oom, sh_main, and fakes.cpp's own calls into the vos
-// (os_mkdir and the rest) are not in it.
+// (os_rmdir and the rest) are not in it.
 //
 // - Every entry is required.
 // - An implementation calls its own module directly (plt_*, vos_*), not
@@ -706,7 +712,8 @@ static void    lib_traceend(Os *, Arena, void *key, i32 status, b32 retracted);
 // 11: os_access
 // 12: os_stat accepts ST_NOEXEC independently of the follow bit
 // 13: Spawn.detach
-enum : i32 { OSVTABLE_VERSION = 13 };
+// 14: os_mkdir and os_utime
+enum : i32 { OSVTABLE_VERSION = 14 };
 
 struct OsVtable {
     i32 version;  // the OSVTABLE_VERSION it implements
@@ -769,6 +776,8 @@ struct OsVtable {
     decltype(os_ready)      *ready;
     decltype(os_monotime)   *monotime;
     decltype(os_access)     *access;
+    decltype(os_mkdir)      *mkdir;
+    decltype(os_utime)      *utime;
 };
 // Entry point, called by the platform after it fills in OsInfo. Given a
 // table of another OSVTABLE_VERSION, it writes a message to std[2]

@@ -598,6 +598,7 @@ struct Spawnto {
     Handle proc;   // BADHANDLE if it did not start
     i64    pid;
     b32    retry;  // not a program after all: run the stage as a vproc
+    b32    job;    // for a background job or coprocess, not a stage
 };
 
 enum : i32 {  // the trap table: EXIT, signals 1-64, then the others
@@ -1196,8 +1197,10 @@ static void sigpipe(Shell *sh)
 
 static b32 fileistty(Shell *, File *);
 
-// Write to one of the shell's descriptors, through its current file.
-static b32 fdwrite(Shell *sh, i32 fd, Str s)
+// Write to one of the shell's descriptors, through its current file. A
+// pipe without readers is the writer's death (sigpipe), unless it writes
+// as a program of its own (applets.cpp), which finds it in writeerr.
+static b32 fdwrite(Shell *sh, i32 fd, Str s, b32 program = 0)
 {
     sh->writeerr = E_BADF;
     if (fd<0 || fd>=FDMAX) return 0;
@@ -1239,7 +1242,7 @@ static b32 fdwrite(Shell *sh, i32 fd, Str s)
         break;
     }
     if (err == E_PIPE) {
-        sigpipe(sh);
+        if (!program) sigpipe(sh);
     } else if (err && sh->sched->cur->intr) {
         sigtaken(sh);  // a signal that kills this level does so now
     }

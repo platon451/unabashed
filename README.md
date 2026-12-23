@@ -10,6 +10,11 @@ The shell has two modes depending on its invocation name:
 * `sh`/`ash`/`lash`: *native* mode with native paths, like [busybox-w32][]
 * `bash` or any other name: *msys* mode with unix paths
 
+The plain forms of `cat`, `head`, `wc`, `basename`, `dirname`, `rm`,
+`mkdir` and `touch` run inside the shell when PATH leads to the MSYS2 or
+w64devkit program. `UNABASHED_APPLETS=0` in the environment starts the
+programs instead.
+
 unabashed is written in a C++20 subset without the C++ standard library.
 Line editing is built in and it has no dependencies.
 
