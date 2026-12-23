@@ -514,6 +514,36 @@ off (`UNABASHED_APPLETS=0`) against on:
   locale-dependent output). `wc` with three counts and `rm` of a
   directory differ between the two kinds or need care for no gain.
 
+## File status by name (2026-12-24)
+
+Opening a file costs about 70 us on C:, where a virus scanner's filter
+looks at every open, and 12 us on D:. `GetFileAttributesExW` opens it
+too. `GetFileInformationByName` (Windows 11 24H2) asks the file system
+without an open, in 4 us on both, and says all `os_stat` needs of what
+does not exist, of directories, and of files whose contents (`#!`, `MZ`)
+do not matter. Links, devices, network paths and errors go on to the
+open as before. Medians in ms, `bash -c` without a console:
+
+| `bash -c` with | Before | After |
+|---|---:|---:|
+| nothing | 7.95 | 7.90 |
+| 1 missing command, 28 PATH entries | 11.40 | 8.52 |
+| 5 missing commands | 23.63 | 9.86 |
+| 200 `[ -f missing ]` on C: | 36.91 | 10.81 |
+| 200 `[ -f present ]` on C: | 24.15 | 9.20 |
+| 200 `[ -d dir ]` on C: | 24.27 | 9.19 |
+| 200 `[ -f present ]` on D: | 11.50 | 9.58 |
+| 100 `cd` | 16.76 | 8.67 |
+| `bench/b16.sh` (missing commands) | 1216 | 159 |
+| `bench/b17.sh` (configure's programs) | 171 | 127 |
+
+- This took the place of a planned parallel PATH search. For one missing
+  name in 25 directories (us, in a fresh process): opens 5180, one
+  `FindFirstFileExW(name*)` per directory 3550, that on four threads
+  1750, by name 730, by name on four threads 580.
+- `t/win32/035` runs both ways (`-x`) against one expected output.
+- `[ -x file ]` still reads the file's first bytes.
+
 ## Where the time goes
 
 The targets are bash.exe on Windows x64: startup, `bash.exe -c` latency

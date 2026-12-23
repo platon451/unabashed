@@ -1,0 +1,38 @@
+The system cannot find the file specified.
+dir: edrwx
+dir/: edrwx
+file: efsrw
+file/: 
+file/x: 
+empty: efrw
+ro: efsr
+script: efsrwx
+prog.exe: efsrwx
+plain: efsrwx
+jun: edrwxh
+jun/: edrwxh
+jun/in: efsrw
+hard: efsrw
+gone: 
+gone/x: 
+none: 
+none/x: 
+nul: erwc
+./dir/../file: efsrw
+C:/: edsrwx
+c:/windows: edsrwx
+Q:/x: 
+same
+other
+same
+same
+newer
+older
+in
+no
+no
+./prog
+./script
+dir empty file hard jun plain prog.exe raw ro script test.sh
+dir/ jun/ e*/
+status 0

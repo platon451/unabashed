@@ -109,6 +109,25 @@ struct FileAttributes {  // WIN32_FILE_ATTRIBUTE_DATA
 };
 static_assert(sizeof(FileAttributes) == 36);
 
+struct FileStatBasic {  // FILE_STAT_BASIC_INFORMATION
+    u64      index;
+    Filetime ctime;
+    Filetime atime;
+    Filetime mtime;
+    Filetime change;
+    i64      alloc;
+    i64      size;
+    u32      attr;
+    u32      reparsetag;
+    u32      nlink;
+    u32      devtype;
+    u32      devchars;
+    u32      reserved;
+    u64      volume;  // its low half is the serial number FileInfo has
+    u64      id[2];
+};
+static_assert(sizeof(FileStatBasic) == 104);
+
 struct FileInfo {  // BY_HANDLE_FILE_INFORMATION
     u32      attr;
     Filetime ctime;
@@ -593,6 +612,7 @@ struct PipeLocalInfo {  // FILE_PIPE_LOCAL_INFORMATION
     u32 outquota, writequota, state, end;
 };
 
+using GetFileInformationByNameFn = b32 (__stdcall *)(c16 const *, i32, void *, u32);
 using NtQueryInformationFileFn = i32 (__stdcall *)(uz, IoStatusBlock *, void *, u32, i32);
 using NtQueryInformationProcessFn = i32 (__stdcall *)(uz, i32, void *, u32, u32 *);
 
@@ -635,6 +655,7 @@ struct Os {
     Fibers fibers;
     void (__stdcall *now)(Filetime *);  // precise clock where available
     NtQueryInformationFileFn queryfile;  // ntdll, resolved at run time
+    GetFileInformationByNameFn statbyname;  // Windows 11 24H2, or null
     NtQueryInformationProcessFn queryproc;  // ntdll, likewise
     Str  exe;  // this program, for self-spawning (os_spawn with an image)
     b32  (__stdcall *cancelsync)(uz);    // CancelSynchronousIo, Vista
@@ -3685,9 +3706,38 @@ static Stat plt_stat(Os *os, Arena scratch, Str path, i32 options)
     }
 
     Str16 w     = widepath(&scratch, path);
-    // GetFileAttributesExW describes a reparse point itself, not its
-    // target. Leave links, devices and unusual errors to the handle path.
-    if ((options & ST_NOEXEC) && hasdrive(path)) {
+    b32   exe   = hassuffix(path, ".exe");
+    // Without opening the file, at a sixth of the cost where a virus
+    // scanner looks at each open: what does not exist, directories, and
+    // files whose contents do not matter. Like GetFileAttributesExW
+    // below it describes a reparse point itself, not its target. Leave
+    // links, devices and unusual errors to the handle path.
+    if (os->statbyname && hasdrive(path)) {
+        FileStatBasic sb;
+        enum { FileStatBasicByNameInfo = 3, FILE_DEVICE_DISK = 7 };
+        if (os->statbyname(w.data, FileStatBasicByNameInfo, &sb, sizeof(sb))) {
+            b32 dir  = !!(sb.attr & FILE_ATTRIBUTE_DIRECTORY);
+            b32 link = !!(sb.attr & FILE_ATTRIBUTE_REPARSE_POINT);
+            if (!link && dironly && !dir) {
+                r.err = E_NOTDIR;
+                return r;
+            }
+            if (!link && sb.devtype==FILE_DEVICE_DISK && (dir || exe || (options & ST_NOEXEC))) {
+                r = fromattrs(sb.attr, sb.mtime, sb.atime, sb.size);
+                r.nlink = (i32)sb.nlink;
+                r.dev   = (u32)sb.volume;
+                r.ino   = (i64)sb.index;
+                r.mode |= !dir && exe && !(options & ST_NOEXEC) ? 0111 : 0;
+                return r;
+            }
+        } else {
+            i32 code = GetLastError();
+            if (notfound(code)) {
+                r.err = errnum(code);
+                return r;
+            }
+        }
+    } else if ((options & ST_NOEXEC) && hasdrive(path)) {
         FileAttributes fa;
         if (GetFileAttributesExW(w.data, GetFileExInfoStandard, &fa)) {
             if (!(fa.attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
@@ -3706,7 +3756,6 @@ static Stat plt_stat(Os *os, Arena scratch, Str path, i32 options)
             }
         }
     }
-    b32   exe   = hassuffix(path, ".exe");
     i32   flags = FILE_FLAG_BACKUP_SEMANTICS;
     flags |= follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT;
 
@@ -5307,7 +5356,10 @@ static void *dynamic(c16 const *dll, char const *name)
 // code paths for its I/O, as if CancelSynchronousIo were missing.
 static void xpio(Os *os, Str *env, iz nenv)
 {
-    if (envget(env, nenv, "unabashed_xpio").data) os->cancelsync = 0;
+    if (envget(env, nenv, "unabashed_xpio").data) {
+        os->cancelsync = 0;
+        os->statbyname = 0;
+    }
 }
 
 static Str fromwidez(Arena *a, c16 *s)
@@ -5367,6 +5419,7 @@ static void dynamics(Os *os)
 {
     os->now = GetSystemTimeAsFileTime;
     os->queryfile = (NtQueryInformationFileFn)dynamic(u"ntdll.dll", "NtQueryInformationFile");
+    os->statbyname = (GetFileInformationByNameFn)dynamic(u"kernelbase.dll", "GetFileInformationByName");
     void *precise = dynamic(u"kernel32.dll", "GetSystemTimePreciseAsFileTime");
     if (precise) {
         os->now = (void (__stdcall *)(Filetime *))precise;  // Windows 8
