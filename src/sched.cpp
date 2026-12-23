@@ -943,9 +943,10 @@ static iz pipereadraw(Sched *s, Pipe *p, u8 *buf, iz len)
         p->rtag = s->cur->tag;
         p->read = 1;
     }
-    for (iz i = 0; i < n; i++) {
-        buf[i] = p->buf[(p->head + i) & (PIPECAP - 1)];
-    }
+    iz whole = PIPECAP - p->head;  // up to where the ring wraps
+    whole = n<whole ? n : whole;
+    copybytes(buf, p->buf+p->head, whole);
+    copybytes(buf+whole, p->buf, n-whole);
     p->head = (p->head + n) & (PIPECAP - 1);
     p->len -= n;
     wakeall(s, &p->wwait);
@@ -986,9 +987,10 @@ static i32 pipewrite(Sched *s, Pipe *p, u8 *buf, iz len)
         tracewrite(s, &p->wtrace);
         if (s->chaos && n>1) n = 1 + chaosrand(s)%(u32)n;
         iz tail = (p->head + p->len) & (PIPECAP - 1);
-        for (iz i = 0; i < n; i++) {
-            p->buf[(tail + i) & (PIPECAP - 1)] = buf[i];
-        }
+        iz whole = PIPECAP - tail;  // up to where the ring wraps
+        whole = n<whole ? n : whole;
+        copybytes(p->buf+tail, buf, whole);
+        copybytes(p->buf, buf+whole, n-whole);
         p->len += n;
         buf += n;
         len -= n;
