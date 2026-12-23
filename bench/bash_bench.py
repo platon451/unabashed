@@ -33,6 +33,7 @@ Usage (best run from cmd, NOT from inside Claude Code or Git Bash):
   py bash_bench.py --shell before=C:\\a\\bash.exe --shell after=C:\\b\\bash.exe \\
                    --only before,after --baseline before      # A/B comparison
   py bash_bench.py --floor build/argv.exe                     # subtract process startup
+  py bash_bench.py --console none                             # as Claude Code starts it
   py bash_bench.py --bash-env clear                           # without .bashrc (BASH_ENV)
   py bash_bench.py --only w64dk,orig --baseline orig          # against release build
 
@@ -126,6 +127,11 @@ TESTS = [
     ("cc_pipe100",      "cc",
         'n=0; i=0; while [ $i -lt 100 ]; do echo $i | grep -q 9 && n=$((n+1)); i=$((i+1)); done; echo $n',
         True, r"^19\s*$"),
+    # several programs in one call, as agents chain them
+    ("cc_chain",        "cc",
+        'git status --short | head -5 >/dev/null; ls | grep -c . ; git rev-parse --short HEAD >/dev/null; '
+        'cat .git/HEAD | wc -l; git branch --show-current >/dev/null',
+        False, POSNUM),
     ("cc_tree_count",   "cc",     "set -o pipefail; find . -type f | wc -l", True, POSNUM),
     # no pipefail: xargs returns 123 if grep finds no match in a batch
     ("cc_grep_files",   "cc",
@@ -200,11 +206,22 @@ class Variant:
         self.disabled = None  # reason if variant failed completely
 
 
+# What console the measured shells get (--console). It decides much of a
+# program's cost: without one, a shell must give its programs their own.
+CONSOLES = {
+    "inherit": 0,           # this script's, if it has one
+    "none":    0x00000008,  # DETACHED_PROCESS: as agents and services start them
+    "hidden":  0x08000000,  # CREATE_NO_WINDOW: its own, without a window
+}
+CREATION_FLAGS = 0
+
+
 def run(argv, cwd, env, timeout):
     """Run argv, returning (seconds, returncode, stdout, stderr). rc=None on timeout."""
     t0 = time.perf_counter()
     try:
-        p = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, timeout=timeout)
+        p = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL, creationflags=CREATION_FLAGS)
         dt = time.perf_counter() - t0
         return dt, p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
@@ -791,6 +808,9 @@ def main():
     ap.add_argument("--skip-plain", action="store_true", help="omit OpenCode form (p_*)")
     ap.add_argument("--bash-env", choices=("inherit", "clear"), default="inherit",
                     help="inherit BASH_ENV/ENV or clear them for all runs (default: inherit)")
+    ap.add_argument("--console", choices=sorted(CONSOLES), default="inherit",
+                    help="console of the measured shells: this script's, none (as Claude Code "
+                         "starts them) or a hidden one of their own (default: inherit)")
     ap.add_argument("--floor", default=None, metavar="EXE",
                     help="no-op executable (e.g. tools/argv.cpp); measured each round and subtracted from bare")
     ap.add_argument("--strict", action="store_true",
@@ -817,6 +837,10 @@ def main():
 
     if args.seed is not None:
         random.seed(args.seed)
+    if args.console != "inherit" and os.name != "nt":
+        ap.error("--console needs Windows")
+    global CREATION_FLAGS
+    CREATION_FLAGS = CONSOLES[args.console]
 
     repo = str(Path(args.repo).resolve())
     out_dir = Path(args.out).resolve()
@@ -868,7 +892,7 @@ def main():
         base_env.pop("ENV", None)
     base_env["BENCH_LOAD_RC"] = "0" if args.bash_env == "clear" else "1"
     base_env["BENCH_FIX"] = fixtures.as_posix() if fixtures else ""
-    envinfo = {"bash_env": args.bash_env, "bash_env_value": bash_env_value,
+    envinfo = {"console": args.console, "bash_env": args.bash_env, "bash_env_value": bash_env_value,
                "msystem": os.environ.get("MSYSTEM", ""),
                "path_head": os.environ.get("PATH", "").split(os.pathsep)[:5]}
 
@@ -883,6 +907,7 @@ def main():
 
     print(f"Python {platform.python_version()} on {platform.platform()}")
     print(f"Repo/working dir: {repo}")
+    print(f"Console: {args.console}")
     print(f"Temp: {work}" + ("" if not args.keep else " (kept)"))
     print(f"Tests: {len(tests)}  (cc={sum(1 for t in tests if t[1] == 'cc')}, "
           f"plain={sum(1 for t in tests if t[1] == 'plain')})")
@@ -980,6 +1005,15 @@ def main():
         eta = elapsed / (r + 1) * (rounds - r - 1)
         extra = (" | " + fmt_window(mon.window(t_round, now), mon.active_keys(), mon.unreadable())) if mon else ""
         print(f"  Run {tag} done  ({elapsed:6.0f} s elapsed, ~{eta:5.0f} s left){extra}", flush=True)
+
+    # The same program all along: if its time moves, so did the machine
+    if len(floor_samples) >= 6:
+        third = len(floor_samples) // 3
+        first = statistics.median(floor_samples[:third])
+        last = statistics.median(floor_samples[-third:])
+        if max(first, last) > 1.15 * min(first, last):
+            print(f"WARNING: the floor moved from {first * 1000:.1f} to {last * 1000:.1f} ms during the "
+                  "run: something else is using the machine. Discard these results and repeat.")
 
     sysrep = None
     if mon:
