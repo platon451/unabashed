@@ -757,6 +757,12 @@ Moved from M5a: limits of the test tiers, not of the shell.
   (more stay /dev/fd/N); a grandchild still reading a bridge's path
   after its program has exited is cut off, as the procsub's descriptor
   closes with the command. (m5a.md step 8, M9 step 5)
+- **Accepted: MSYS2 programs append at a position.** A program that
+  Cygwin did not start takes a handle that can only append for one to
+  read, so `>>` gives it one that writes, placed at the end. Two such
+  programs appending to one file at the same time, each with a `>>` of
+  its own, can overwrite each other, as when cmd.exe starts them. In Git
+  Bash they learn of O_APPEND. (win32.cpp, writable)
 - **Accepted: some programs run in-process.** cat, head, wc, basename,
   dirname, rm, mkdir and touch in their plain forms are done by the
   shell where PATH leads to an MSYS2 program or w64devkit's busybox

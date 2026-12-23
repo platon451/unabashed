@@ -3460,6 +3460,7 @@ static i32 runprogram(Shell *sh, Arena a, Str path, Str *argv, iz argc,
         sp.nenv    = tg.env.len;
         sp.crtslot = tg.crtslot;
         sp.detach  = tg.detach;
+        sp.cygwin  = tg.cygwin;
     }
     // Under job control a background job's program joins the job's
     // group (spawngrp), and a foreground program leads a group of its
