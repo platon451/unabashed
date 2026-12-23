@@ -481,6 +481,39 @@ nine interleaved runs in ms, a control program at 7.6 before and after:
 - `t/win32/034` needs `tools/conmode`; `bench/bash_bench.py --console
   none` measures this case, and `bench/run` keeps the caller's console.
 
+## Small programs in-process (2026-12-24)
+
+Configure scripts and agents mostly start programs that do microseconds
+of work. `src/applets.cpp` does the plain forms of `cat`, `head`, `wc`,
+`basename`, `dirname`, `rm`, `mkdir` and `touch` in the shell when PATH
+has led to an MSYS2 program or w64devkit's busybox, and starts the
+program for everything else. Medians in ms, shell without a console,
+off (`UNABASHED_APPLETS=0`) against on:
+
+| `bash -c` with | Off | On |
+|---|---:|---:|
+| `x=$(cat small)` | 26.3 | 10.5 |
+| `cat >f <<EOF` | 25.1 | 11.0 |
+| `mkdir`, `touch` and `rm` | 54.9 | 11.6 |
+| `basename` and `dirname` | 40.6 | 10.6 |
+| `git log \| head` | 87 | 58 |
+| `cat small \| wc -l` | 32.9 | 12.1 |
+| `cat 80MB \| grep` | 103 | 90.5 |
+| `wc -l 80MB` | 65.9 | 35.7 |
+| `cat 80MB \| wc -l` | 82.8 | 77.6 |
+| `bench/b17.sh` (configure's programs) | 2500 | 180 |
+
+- The rule is to decline before anything is read or written, so that
+  every message and odd case is the program's own. `tools/applets`
+  compares some 215 commands for each of the two kinds.
+- `wc -l` counts sixteen bytes at a time: byte by byte it was slower
+  than the program on 80 MB. The pipes between stages in the shell also
+  copied byte by byte, and now copy in blocks.
+- Left out: `uname` (what it prints depends on the runtime's version),
+  `sleep` (nothing to gain), `ls`, `sort`, `grep`, `sed` (large, with
+  locale-dependent output). `wc` with three counts and `rm` of a
+  directory differ between the two kinds or need care for no gain.
+
 ## Where the time goes
 
 The targets are bash.exe on Windows x64: startup, `bash.exe -c` latency

@@ -61,6 +61,16 @@ static i32 os_unlink(Os *os, Arena scratch, Str path)
     return osvtable(os)->unlink(os, scratch, path);
 }
 
+static i32 os_mkdir(Os *os, Arena scratch, Str path, i32 mode)
+{
+    return osvtable(os)->mkdir(os, scratch, path, mode);
+}
+
+static i32 os_utime(Os *os, Arena scratch, Str path, i64 mtime)
+{
+    return osvtable(os)->utime(os, scratch, path, mtime);
+}
+
 static i32 os_rename(Os *os, Arena scratch, Str from, Str to)
 {
     return osvtable(os)->rename(os, scratch, from, to);

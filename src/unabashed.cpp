@@ -195,6 +195,7 @@ static i32 selftest(Os *os, Arena *perm, Output *out)
 #include "expand.cpp"
 #include "glob.cpp"
 #include "spawn.cpp"
+#include "applets.cpp"
 #include "exec.cpp"
 #include "proc.cpp"
 #include "builtins.cpp"

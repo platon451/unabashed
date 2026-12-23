@@ -1154,7 +1154,7 @@ static Handle spawndirect(Shell *sh, Node *stage, File *in, File *out,
         out->refs++;
         fdset(sh, 1, out, 0, &scratch);
     }
-    Spawnto sp = {BADHANDLE, 0, 0};
+    Spawnto sp = {BADHANDLE, 0, 0, !isstage};
     SubJob  j  = {};
     j.kind = SUB_NODE;
     j.node = stage;

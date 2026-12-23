@@ -3273,6 +3273,18 @@ static i32 runprogram(Shell *sh, Arena a, Str path, Str *argv, iz argc,
     if (sh->win32) {
         // What starts, and how: decided here, before descriptors move
         tg = wintarget(sh, &a, path, argv, argc, env, hit);
+        if (!LIBMODE && !tg.err && tg.applet && !execing) {
+            i32 status = runapplet(sh, a, &tg, env);
+            if (status>=0 && !sh->spawnto) {
+                // As after a program, below
+                undotemps(sh, argv);
+                if (sh->jobs || sh->coprocs) {
+                    polljobs(sh);
+                    cleanupjobs(sh);
+                }
+            }
+            if (status >= 0) return status;
+        }
         if (!tg.err && !tg.self && sh->spawnto && needsbridge(sh, argv, argc)) {
             // A direct pipeline stage's descriptors are not the
             // shell's to bridge: it runs as a stage of shell code

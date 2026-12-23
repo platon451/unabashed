@@ -543,6 +543,20 @@ programs fakes.cpp already has (`mkdir`), or merely look programs up,
 so that the vos can run them; M5a step 4 settles the list.
 `t/msys/*-crlf-*.sh` keep their CRLF line endings (.gitattributes).
 
+## Programs in-process (applets)
+
+    APPLETS_PARTS=4 APPLETS_PART=0 tools/applets SHELL BINDIR WORKDIR
+
+Compares what `src/applets.cpp` does in the shell with the programs it
+stands in for: `BINDIR` is w64devkit's `bin` or Git's `usr/bin`. Each
+command runs with `UNABASHED_APPLETS=0` and with `=trace` in a fresh
+directory of fixtures; output, errors, status and the files left must
+agree, and the trace must say what the case expects, done in-process or
+started. `APPLETS_PARTS` splits the list for runs side by side, each
+with a `WORKDIR` of its own (outside the repository). Run it for both
+kinds after a change there or an update of w64devkit or Git.
+`t/winvos/059` covers when an applet declines.
+
 ## Agent batch (bench/agent)
 
     bench/agent/run [-n RUNS] [-d DRIVER] WORKDIR [SHELL]

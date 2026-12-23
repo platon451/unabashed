@@ -677,7 +677,11 @@ struct Target {
     b32        self;     // our own shell, which opens /dev/fd/N itself
     b32        cygwin;   // an MSYS2 or Cygwin program
     b32        detach;   // needs no console (Spawn.detach)
+    i32        applet;   // AP_*: what runapplet may do in its place
+    Slice<Str> args;     // for that, the arguments as the program gets them
 };
+
+static i32 appletkind(Str name);  // applets.cpp
 
 static Located locate(Shell *sh, Arena *a, Str path)
 {
@@ -807,6 +811,11 @@ static Target imagetarget(Shell *sh, Arena *a, Str native, Stat st, Sniff s,
         t.env     = msyschildenv(sh, a, env);
         t.cygwin  = 1;
         t.detach  = 1;  // for a native child it makes a hidden console
+        Str dir = takehead(native, native.len-lastpart(native).len);
+        if (s.pe.posix==POSIX_MSYS && sh->pathmode==PM_MSYS && hasext(dir, "/usr/bin/")) {
+            t.applet = appletkind(lastpart(native));  // coreutils'
+            t.args   = argv;
+        }
         return t;
     }
 
@@ -827,6 +836,8 @@ static Target imagetarget(Shell *sh, Arena *a, Str native, Stat st, Sniff s,
             t.env     = env;
             t.crtslot = s.pe.width;  // busybox.exe, an msvcrt program
             t.detach  = leafapplet(applet);
+            t.applet  = appletkind(applet);
+            t.args    = v;
             return t;
         }
         // busybox-w32's libtool hack (w64devkit issue 50)
@@ -842,6 +853,8 @@ static Target imagetarget(Shell *sh, Arena *a, Str native, Stat st, Sniff s,
         }
         t.cmdline = cmdline(a, v, SPLIT_MSVCRT);
         t.env     = env;
+        t.applet  = s.leaf ? appletkind(lastpart(native)) : 0;
+        t.args    = v;
         return t;
     }
 
@@ -857,6 +870,8 @@ static Target imagetarget(Shell *sh, Arena *a, Str native, Stat st, Sniff s,
     for (iz i = 0; i < rest.len; i++) v = push(a, v, rest[i]);
     t.cmdline = cmdline(a, v, SPLIT_MSYS);
     t.env     = cenv;
+    t.applet  = s.leaf ? appletkind(lastpart(native)) : 0;
+    t.args    = v;
     return t;
 }
 

@@ -609,6 +609,22 @@ static i32 plt_unlink(Os *os, Arena scratch, Str path)
     return unlink(cpath(&scratch, path)) ? coreerr(errno) : 0;
 }
 
+static i32 plt_mkdir(Os *os, Arena scratch, Str path, i32 mode)
+{
+    flushw(os);
+    return mkdir(cpath(&scratch, path), (mode_t)mode) ? coreerr(errno) : 0;
+}
+
+static i32 plt_utime(Os *os, Arena scratch, Str path, i64 mtime)
+{
+    flushw(os);
+    struct timespec ts[2] = {};
+    i64 nsec = (mtime%1000000000 + 1000000000) % 1000000000;
+    ts[0].tv_nsec = ts[1].tv_nsec = nsec;
+    ts[0].tv_sec  = ts[1].tv_sec  = (time_t)((mtime - nsec)/1000000000);
+    return utimensat(AT_FDCWD, cpath(&scratch, path), ts, 0) ? coreerr(errno) : 0;
+}
+
 static i32 plt_rename(Os *os, Arena scratch, Str from, Str to)
 {
     flushw(os);
@@ -2377,6 +2393,8 @@ static constexpr OsVtable pltvtable = {
     .ready      = plt_ready,
     .monotime   = plt_monotime,
     .access     = plt_access,
+    .mkdir      = plt_mkdir,
+    .utime      = plt_utime,
 };
 
 
