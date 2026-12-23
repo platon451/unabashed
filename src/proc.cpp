@@ -294,6 +294,7 @@ static File *copyfile(Shell *c, File *f)
         if (h == BADHANDLE) return 0;
     }
     File *r = newfile(c, f->kind, f->flags);
+    r->stage = f->stage;
     switch (f->kind) {
     case F_OS:
         r->h    = h;
@@ -1429,12 +1430,14 @@ static void runpipeline(Shell *sh, Node *n, Arena scratch)
                 return;
             }
             in[k+1] = newfile(sh, F_OS, OF_READ);
+            in[k+1]->stage = sh->subshell + 1;
             in[k+1]->h = p.r;
             out[k] = newfile(sh, F_OS, OF_WRITE);
             out[k]->h = p.w;
         } else {
             Pipe *p = newpipe(s);
             in[k+1] = newfile(sh, F_PIPE, OF_READ);
+            in[k+1]->stage = sh->subshell + 1;
             in[k+1]->pipe = p;
             out[k] = newfile(sh, F_PIPE, OF_WRITE);
             out[k]->pipe = p;

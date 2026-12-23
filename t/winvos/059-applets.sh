@@ -23,7 +23,15 @@ rm d/new; rm -f d/new; echo "status $?"; [ -e d/new ] || echo gone
 FOO=1 cat f >g; cat <g
 stages '( cat f ) | cat | wc -l'
 stages '/usr/bin/cat f | wc -c'
+stages 'cat f | head -n 1 | cat'
+stages 'x=$(cat f | head -n 1); echo "$x"'
+stages 'cat f | ( head -n 1 )'
 echo "== started"
+# head loses what it has read past its lines: not where others read on
+stages 'cat f | { head -n 1; cat; }'
+stages 'cat f | { ( head -n 1 ); cat; }'
+stages 'cat f | while :; do head -n 1; break; done'
+stages 'head -n 1 < <(cat f)'
 stages 'cat -n f | head -1'
 cat nosuch; echo "status $?"
 head -n -1 f
