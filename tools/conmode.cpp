@@ -1,12 +1,14 @@
 // conmode: show the console's output mode, after setting it, for tests
 // $ cc -nostartfiles -o conmode.exe conmode.cpp
 //
-// usage: conmode [MODE]
+// usage: conmode [MODE | ctrl-c]
 //
 // Prints the output mode of its console's active screen buffer
 // (CONOUT$) in hex, after setting it to MODE (hex) if given: 3 is
 // processed output that wraps, 7 the same with escape sequences
-// interpreted (ENABLE_VIRTUAL_TERMINAL_PROCESSING). The exit status is
+// interpreted (ENABLE_VIRTUAL_TERMINAL_PROCESSING). With ctrl-c it first
+// sends Ctrl-C to every process on the console but itself, and gives
+// them a moment to act on it. The exit status is
 // 0, or 125 with no console, a bad MODE or one the console refuses.
 // Runs on Windows XP and later. Used by t/win32 to test the mode the
 // shell leaves its console in.
@@ -37,9 +39,12 @@ enum : uz { INVALID_HANDLE_VALUE = (uz)-1 };
 W32(uz,   CreateFileW(c16 const *, i32, i32, void *, i32, i32, uz));
 W32(void, ExitProcess[[noreturn]](u32));
 W32(c16 *,GetCommandLineW());
+W32(b32,  GenerateConsoleCtrlEvent(i32, i32));
 W32(b32,  GetConsoleMode(uz, u32 *));
 W32(uz,   GetStdHandle(i32));
+W32(b32,  SetConsoleCtrlHandler(void *, b32));
 W32(b32,  SetConsoleMode(uz, u32));
+W32(void, Sleep(i32));
 W32(b32,  WriteFile(uz, void const *, i32, i32 *, void *));
 
 static_assert(sizeof(uz) == 8, "conmode requires Windows x64");
@@ -71,11 +76,18 @@ extern "C" void mainCRTStartup()
                          0, OPEN_EXISTING, 0, 0);
     if (con == INVALID_HANDLE_VALUE) fail("no console");
     u32 mode = 0;
-    if (cmd[i]) {
+    c16 const *ctrlc = u"ctrl-c";
+    iz n = 0;
+    for (; ctrlc[n] && cmd[i+n]==ctrlc[n]; n++) {}
+    if (!ctrlc[n]) {
+        SetConsoleCtrlHandler(0, 1);
+        if (!GenerateConsoleCtrlEvent(0, 0)) fail("cannot send Ctrl-C");
+        Sleep(200);
+    } else if (cmd[i]) {
         for (; cmd[i] && cmd[i]!=' ' && cmd[i]!='\t'; i++) {
             c16 d = cmd[i];
             i32 v = d>='0'&&d<='9' ? d-'0' : d>='a'&&d<='f' ? d-'a'+10 : -1;
-            if (v<0 || mode>>24) fail("usage: conmode [MODE]");
+            if (v<0 || mode>>24) fail("usage: conmode [MODE | ctrl-c]");
             mode = mode<<4 | (u32)v;
         }
         if (!SetConsoleMode(con, mode)) fail("the console refuses the mode");

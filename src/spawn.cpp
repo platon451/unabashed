@@ -27,6 +27,7 @@ struct Sniff {
     Str    line;  // FK_SCRIPT: what follows #!, up to CR or LF
     b32    ape;   // starts with MZqFpD (an Actually Portable Executable)
     b32    stub;  // a w64devkit busybox alias stub (bbstub)
+    b32    leaf;  // a busybox applet that starts no programs (bbleaf)
 };
 
 struct SniffEntry {
@@ -172,6 +173,49 @@ static b32 bbstub(SniffFile *f, Arena scratch, PeInfo pe, Stat st)
     return 0;
 }
 
+// Is a program name a busybox applet that never starts another program?
+static b32 leafapplet(Str name)
+{
+    static Str const names[] = {
+        "base32", "base64", "basename", "cat", "chmod", "cksum", "cmp",
+        "comm", "cp", "crc32", "cut", "date", "dd", "df", "diff", "dirname",
+        "dos2unix", "du", "echo", "egrep", "expand", "expr", "factor",
+        "false", "fgrep", "fold", "grep", "head", "hexdump", "id", "join",
+        "ln", "ls", "md5sum", "mkdir", "mktemp", "mv", "nl", "nproc", "od",
+        "paste", "printf", "pwd", "readlink", "realpath", "rev", "rm",
+        "rmdir", "sed", "seq", "sha1sum", "sha256sum", "sha512sum", "shuf",
+        "sleep", "sort", "split", "stat", "sum", "sync", "tac", "tail",
+        "tee", "test", "touch", "tr", "true", "truncate", "uname",
+        "unexpand", "uniq", "unix2dos", "uudecode", "uuencode", "wc",
+        "which", "whoami", "xxd", "yes",
+    };
+    if (name.len>4 && equalfold(taketail(name, 4), ".exe")) name = cuttail(name, 4);
+    for (iz i = 0; i < countof(names); i++) {
+        if (equalfold(name, names[i])) return 1;
+    }
+    return 0;
+}
+
+// Is an image busybox itself under the name of such an applet, as in
+// w64devkit: like the busybox.exe beside it in its size and its first
+// bytes, which take in the PE header's time stamp and checksum? Not a
+// stub, which starts busybox.exe.
+static b32 bbleaf(Shell *sh, Arena scratch, Str native, PeInfo pe, Stat st, Str head)
+{
+    Str name = lastpart(native);
+    if (!pe.crt || pe.posix || pe.ours || !leafapplet(name)) return 0;
+    Str  bb = concat(&scratch, takehead(native, native.len-name.len), "busybox.exe");
+    Stat b  = os_stat(sh->os, scratch, bb, 1|ST_OWN|ST_NOEXEC);
+    if (b.err || b.type!=FT_FILE || b.size!=st.size) return 0;
+    Opened o = os_open(sh->os, scratch, bb, OF_READ|OF_OWN, 0);
+    if (o.err) return 0;
+    u8 buf[SNIFFHEAD];
+    SniffFile f = {sh->os, o.h, allocbytes(&scratch, SNIFFWINDOW), 0, 0};
+    iz n = sniffread(&f, 0, buf, countof(buf));
+    os_close(sh->os, o.h);
+    return n==countof(buf) && Str{buf, n}==head;
+}
+
 // What the file at a canonical native path holds, given its status.
 // The #! line is a copy in a: the cache may start over at the next
 // sniff, and an uncached line has nowhere else to live.
@@ -215,6 +259,7 @@ static Sniff sniff(Shell *sh, Arena *a, Str native, Stat st)
         s.kind = s.pe.ok ? FK_PE : FK_MZ;
         s.ape  = startswith(h, "MZqFpD");
         s.stub = bbstub(&f, scratch, s.pe, st);
+        s.leaf = bbleaf(sh, scratch, native, s.pe, st, h);
     }
     os_close(sh->os, o.h);
 
@@ -631,6 +676,7 @@ struct Target {
                          // descriptors above 2 pass in lpReserved2
     b32        self;     // our own shell, which opens /dev/fd/N itself
     b32        cygwin;   // an MSYS2 or Cygwin program
+    b32        detach;   // needs no console (Spawn.detach)
 };
 
 static Located locate(Shell *sh, Arena *a, Str path)
@@ -760,10 +806,12 @@ static Target imagetarget(Shell *sh, Arena *a, Str native, Stat st, Sniff s,
         t.cmdline = cmdline(a, argv, SPLIT_CYGWIN);
         t.env     = msyschildenv(sh, a, env);
         t.cygwin  = 1;
+        t.detach  = 1;  // for a native child it makes a hidden console
         return t;
     }
 
     t.crtslot = s.pe.crt ? s.pe.width : 0;
+    t.detach  = s.leaf;
     if (sh->pathmode == PM_NATIVE) {
         // A busybox alias stub would run busybox.exe as the applet it
         // is named after: skip it, unless the applet is overridden
@@ -778,6 +826,7 @@ static Target imagetarget(Shell *sh, Arena *a, Str native, Stat st, Sniff s,
             t.cmdline = cmdline(a, v, SPLIT_MSVCRT);
             t.env     = env;
             t.crtslot = s.pe.width;  // busybox.exe, an msvcrt program
+            t.detach  = leafapplet(applet);
             return t;
         }
         // busybox-w32's libtool hack (w64devkit issue 50)

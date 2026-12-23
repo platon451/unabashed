@@ -442,6 +442,45 @@ Measured and not worth doing:
   helper thread starts lazily, exit is ExitProcess. Loader time was not
   visible to the sampler and remains unmeasured.
 
+## Shells without a console (2026-12-23)
+
+Agents and services start `bash.exe` without a console, and every
+measurement above had one. Without it each program got a console of its
+own (CREATE_NO_WINDOW), and with that a conhost.exe: 24-26 ms for a
+trivial program instead of 7.4. Now MSYS2 and Cygwin programs and
+busybox applets that start nothing themselves run without a console
+(DETACHED_PROCESS), and all others share one that the shell makes at
+the first of them (AllocConsoleWithOptions, Windows 11 24H2; before it,
+as ever). `-O2` builds, shell started with DETACHED_PROCESS, medians of
+nine interleaved runs in ms, a control program at 7.6 before and after:
+
+| `bash -c` with | Before | After |
+|---|---:|---:|
+| 1 native program | 38.4 | 39.1 |
+| 3 native programs | 89.0 | 55.5 |
+| 10 native programs | 257.0 | 119.0 |
+| 1 w64devkit `ls` | 44.0 | 25.3 |
+| 5 w64devkit `ls` | 171.8 | 74.7 |
+| 1 Git `ls` | 53.7 | 38.5 |
+| 5 Git `ls` | 223.1 | 138.4 |
+| Git `cat \| grep \| wc` | 73.7 | 51.2 |
+| `git status` | 64.1 | 63.8 |
+| 5 `git rev-parse` | 214.3 | 152.4 |
+| `bench/b17.sh` (configure's programs) | 6180 | 2410 |
+
+- The console costs 16 ms once, as much as the first program's own did.
+- Making it resets the control handlers: without `hushctrl` a program's
+  Ctrl-C there ends the shell (0xc000013a). The standard handles stay.
+- Detached MSYS2 parents (`find -exec`, `xargs`, `env`, `sh -c`, also
+  through `cmd /c`) give native children a hidden console: no window
+  appeared in twelve such cases.
+- Not done: before 24H2 a shell could attach to the console of its first
+  program or of a helper (AttachConsole, 0.3 ms). `git` could start
+  detached too, which Git for Windows allows for and which would save its
+  first 16 ms, but a native program it starts could then open a window.
+- `t/win32/034` needs `tools/conmode`; `bench/bash_bench.py --console
+  none` measures this case, and `bench/run` keeps the caller's console.
+
 ## Where the time goes
 
 The targets are bash.exe on Windows x64: startup, `bash.exe -c` latency
