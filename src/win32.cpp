@@ -4332,6 +4332,33 @@ static Spawned libstartproc(Os *os, Arena scratch, Spawn *s, Str16 app,
 
 static void *dynamic(c16 const *, char const *);
 
+// A handle for a Cygwin program in place of h, a file opened to append.
+// Such a handle lacks FILE_WRITE_DATA, and Cygwin, which gets no open
+// flags from a parent that is not Cygwin, then opens the descriptor for
+// reading: every write fails with EBADF. This one can write anywhere and
+// stands at the end, where the program goes on. Null if h is no such
+// file, or before Vista.
+static uz writable(Os *os, uz h)
+{
+    enum { FILE_READ_DATA = 1, FILE_WRITE_DATA = 2 };
+    IoStatusBlock iosb = {};
+    u32 access = 0;
+    if (filetype(os, h)!=FILE_TYPE_DISK || !os->queryfile ||
+            os->queryfile(h, &iosb, &access, sizeof(access), 8) ||
+            !(access & FILE_APPEND_DATA) || (access & FILE_WRITE_DATA)) {
+        return 0;
+    }
+    typedef uz __stdcall ReOpen(uz, i32, i32, i32);
+    ReOpen *reopen = (ReOpen *)dynamic(u"kernel32.dll", "ReOpenFile");
+    i32 mode = GENERIC_WRITE | (access&FILE_READ_DATA ? GENERIC_READ : 0);
+    uz  w    = reopen ? reopen(h, mode, FILE_SHARE_ALL, 0) : INVALID_HANDLE_VALUE;
+    if (w == INVALID_HANDLE_VALUE) return 0;
+    i64 end = 0;
+    SetFilePointerEx(w, 0, &end, 2);
+    SetHandleInformation(w, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    return w;
+}
+
 // Control events on the hidden console, which come from a program there
 // (GenerateConsoleCtrlEvent), are the other programs' affair.
 static b32 __stdcall hushctrl(u32 type)
@@ -4455,10 +4482,21 @@ static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
     uz    *dups  = alloc<uz>(&scratch, top);  // 0: none
     Wobj **objs  = alloc<Wobj *>(&scratch, top);
     b32   *viaip = alloc<b32>(&scratch, top);
+    uz    *ends  = alloc<uz>(&scratch, s->nfds);  // from writable, in dups
     for (iz i = 0; i < s->nfds; i++) {
         i32 fd = s->fds[i].fd;
         uz  h  = s->fds[i].h;
         if (fd<0 || fd>=top || h==BADHANDLE || dups[fd]) continue;
+        // Descriptors that share a file share its position
+        for (iz k = 0; k<i && !ends[i]; k++) {
+            ends[i] = s->fds[k].h==s->fds[i].h ? ends[k] : 0;
+        }
+        if (ends[i]) {
+            DuplicateHandle(cur, ends[i], cur, dups+fd, 0, 1, DUPLICATE_SAME_ACCESS);
+            continue;
+        }
+        dups[fd] = ends[i] = s->cygwin ? writable(os, h) : 0;
+        if (dups[fd]) continue;
         h = lend(os, h, objs+fd, viaip+fd);
         if (!DuplicateHandle(cur, h, cur, dups+fd, 0, 1, DUPLICATE_SAME_ACCESS)) {
             dups[fd] = 0;

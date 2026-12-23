@@ -237,6 +237,8 @@ struct Spawn {
                       // blob, or 0 to pass only 0-2
     b32      detach;  // Windows: it needs no console, nor does anything it
                       // may start: it gets none if the shell has none
+    b32      cygwin;  // Windows: an MSYS2 or Cygwin program, which takes a
+                      // handle that can only append for one to read
     Rlimit  *rlimits; // the child's limits, RL_COUNT of them, or null
                       // to inherit the shell's (POSIX and the vos only)
     i32     *umask;   // the child's file mode mask, or null to inherit
@@ -712,7 +714,7 @@ static void    lib_traceend(Os *, Arena, void *key, i32 status, b32 retracted);
 // 11: os_access
 // 12: os_stat accepts ST_NOEXEC independently of the follow bit
 // 13: Spawn.detach
-// 14: os_mkdir and os_utime
+// 14: os_mkdir, os_utime and Spawn.cygwin
 enum : i32 { OSVTABLE_VERSION = 14 };
 
 struct OsVtable {
