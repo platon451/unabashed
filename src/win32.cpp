@@ -19,6 +19,7 @@ enum : i32 {
     CREATE_NO_WINDOW             = 0x08000000,
     CREATE_SUSPENDED             = 4,
     CREATE_UNICODE_ENVIRONMENT   = 0x400,
+    DETACHED_PROCESS             = 8,
     DUPLICATE_SAME_ACCESS        = 2,
     EXTENDED_STARTUPINFO_PRESENT = 0x80000,
     ERROR_ACCESS_DENIED          = 5,
@@ -26,6 +27,7 @@ enum : i32 {
     ERROR_DIRECTORY              = 267,
     ERROR_FILE_NOT_FOUND         = 2,
     ERROR_FILENAME_EXCED_RANGE   = 206,
+    ERROR_INVALID_HANDLE         = 6,
     ERROR_INVALID_PARAMETER      = 87,
     ERROR_MORE_DATA              = 234,
     ERROR_NO_DATA                = 232,
@@ -683,7 +685,9 @@ struct Os {
     b32        lateattach; // Windows 8: attach after CreateProcess
     b32        xp;         // Windows XP: 32767-character environments
     b32        spawnready; // console and job setup done for the first child
-    b32        noconsole;  // children get CREATE_NO_WINDOW
+    b32        noconsole;  // the shell started without a console
+    i32        hidden;     // then: 1 once it has one no one sees, for its
+                           // children (hideconsole), -1 if it cannot
     i64        freq;       // QueryPerformanceCounter ticks per second
     i64        youngticks; // 100 ms: programs judged at a Ctrl-C
     Recent     recent[32];
@@ -3356,6 +3360,13 @@ static Opened plt_open(Os *os, Arena scratch, Str path, i32 flags, i32 mode)
         w = widepath(&scratch, path);
     }
 
+    if (os->hidden>0 && (path=="/dev/tty" || equalfold(dev, "CON") ||
+                         equalfold(dev, "CONIN$") || equalfold(dev, "CONOUT$"))) {
+        // The hidden console is no terminal: none, as before it
+        r.err = errnum(ERROR_INVALID_HANDLE);
+        return r;
+    }
+
     uz h = CreateFileW(w.data, access, FILE_SHARE_ALL, 0, disp, attr, 0);
     if (h == INVALID_HANDLE_VALUE) {
         i32 code = GetLastError();
@@ -4295,6 +4306,36 @@ static Spawned libstartproc(Os *os, Arena scratch, Spawn *s, Str16 app,
     return r;
 }
 
+static void *dynamic(c16 const *, char const *);
+
+// Control events on the hidden console, which come from a program there
+// (GenerateConsoleCtrlEvent), are the other programs' affair.
+static b32 __stdcall hushctrl(u32 type)
+{
+    return type < 2;  // Ctrl-C and Ctrl-Break
+}
+
+// Give a shell that started without a console one without a window, for
+// its programs to share. With CREATE_NO_WINDOW each would get its own,
+// and a conhost.exe to go with it, which takes twice as long to start as
+// a small program does. Windows 11 24H2 has the call; before that it is
+// CREATE_NO_WINDOW as ever.
+static void hideconsole(Os *os)
+{
+    struct { i32 mode; b32 useshow; c16 show; } options = {};
+    enum { ALLOC_CONSOLE_MODE_NO_WINDOW = 2, ALLOC_CONSOLE_RESULT_NEW_CONSOLE = 1 };
+    typedef i32 __stdcall Alloc(void *, i32 *);
+    Alloc *alloc = (Alloc *)dynamic(u"kernel32.dll", "AllocConsoleWithOptions");
+    os->hidden = -1;
+    if (!alloc || !os->cancelsync) return;  // also not for UNABASHED_XPIO
+    i32 result   = 0;
+    options.mode = ALLOC_CONSOLE_MODE_NO_WINDOW;
+    if (alloc(&options, &result)<0 || result!=ALLOC_CONSOLE_RESULT_NEW_CONSOLE) return;
+    // It starts with no handlers but the default, which ends the shell
+    SetConsoleCtrlHandler((void *)hushctrl, 1);
+    os->hidden = 1;
+}
+
 static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
 {
     for (iz i = 0; os->rfile && i<s->nfds; i++) {
@@ -4370,6 +4411,8 @@ static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
         if (os->lateattach) setupjobs(os);
         os->spawnready = 1;
     }
+    b32 detach = os->noconsole && s->detach && !self;
+    if (os->noconsole && !detach && !os->hidden) hideconsole(os);
 
     // Inheritable duplicates of the child's descriptors, closed right
     // after creation: 0-2 as the standard handles, and with crtslot the
@@ -4434,7 +4477,11 @@ static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
     b32 bgjob = os->lateattach && noint && !exec && !self;
     uz  ejob  = 0;  // exec's job before Windows 8
     i32 flags = CREATE_UNICODE_ENVIRONMENT;
-    flags |= os->noconsole ? CREATE_NO_WINDOW : 0;
+    if (detach) {
+        flags |= DETACHED_PROCESS;
+    } else if (os->noconsole && os->hidden<0) {
+        flags |= CREATE_NO_WINDOW;
+    }
     if (exec && !os->lateattach) {
         JobLimits own  = {};
         i32       info = JobObjectExtendedLimitInformation;

@@ -757,3 +757,10 @@ Moved from M5a: limits of the test tiers, not of the shell.
   (more stay /dev/fd/N); a grandchild still reading a bridge's path
   after its program has exited is cut off, as the procsub's descriptor
   closes with the command. (m5a.md step 8, M9 step 5)
+- **Accepted: programs share a hidden console.** A shell started without
+  a console gives its native programs one between them (Windows 11
+  24H2), so a console mode or code page one of them sets, and a Ctrl-C it
+  sends to its whole console, reach the others running or started later,
+  as in a terminal; the shell ignores that Ctrl-C. MSYS2 programs and
+  w64devkit's simple applets get no console at all: there /dev/tty fails
+  to open where it was a console no one could see. (perf.md)

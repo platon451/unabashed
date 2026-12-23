@@ -235,6 +235,8 @@ struct Spawn {
     i32      crtslot; // Windows: handle slot width (4 or 8) for passing
                       // descriptors 3 and up in the CRT's lpReserved2
                       // blob, or 0 to pass only 0-2
+    b32      detach;  // Windows: it needs no console, nor does anything it
+                      // may start: it gets none if the shell has none
     Rlimit  *rlimits; // the child's limits, RL_COUNT of them, or null
                       // to inherit the shell's (POSIX and the vos only)
     i32     *umask;   // the child's file mode mask, or null to inherit
@@ -703,7 +705,8 @@ static void    lib_traceend(Os *, Arena, void *key, i32 status, b32 retracted);
 // 10: os_monotime
 // 11: os_access
 // 12: os_stat accepts ST_NOEXEC independently of the follow bit
-enum : i32 { OSVTABLE_VERSION = 12 };
+// 13: Spawn.detach
+enum : i32 { OSVTABLE_VERSION = 13 };
 
 struct OsVtable {
     i32 version;  // the OSVTABLE_VERSION it implements

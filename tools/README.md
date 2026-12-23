@@ -366,7 +366,7 @@ killed, 125 on an error.
 tell which mode the shell left it in. It is CRT-free and XP-capable:
 
     cc -nostartfiles -o conmode.exe tools/conmode.cpp
-    conmode [MODE]
+    conmode [MODE | ctrl-c]
 
 It prints the mode of the console's active screen buffer (`CONOUT$`)
 in hex, after setting it to MODE (hex) if given: `3` is processed
