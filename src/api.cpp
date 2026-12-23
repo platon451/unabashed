@@ -207,6 +207,7 @@ struct Rlimit {
     i64 soft;  // in the system's units, RL_INFINITY for none; compared
     i64 hard;  // unsigned, as rlim_t, so RL_INFINITY is the greatest
     i32 err;   // E_NOSYS: no such limit on this platform
+    i32 pad = 0;  // named, so set: process images hold these (Shell.rl)
 };
 
 struct SpawnFd {
