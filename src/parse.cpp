@@ -140,7 +140,13 @@ struct Node {
     b32    inlist;     // for/select had an explicit "in"
     i32    endline;    // N_SUBSHELL: the line of its ), which bash gives it
                        // N_FUNCDEF: the line declare -F gives it
+    i32    plain;      // N_SIMPLE: how plaincmd found it, 0 not plain
+    i32    nwords;     // and then its words
 };
+
+enum : i32 { PLAIN_ASSIGN = -1 };  // Node.plain: assignments alone
+
+static void plaincmd(Node *);  // exec.cpp
 
 
 // Tokens
@@ -3220,6 +3226,7 @@ static Node *parsecommand(Parser *p)
         s->line  = line;
         w->next  = s->words;
         s->words = w;
+        plaincmd(s);
         L->pst &= ~PST_REDIRLIST;
         return s;
     }
@@ -3228,6 +3235,7 @@ static Node *parsecommand(Parser *p)
     if (!s) {
         syntaxerror(p);
     }
+    plaincmd(s);
     L->pst &= ~PST_REDIRLIST;
     return s;
 }

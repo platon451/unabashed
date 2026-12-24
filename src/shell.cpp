@@ -1008,6 +1008,7 @@ struct Shell {
     u64      entryign;     // ignored on entry, as programs start
     u64      asyncign;     // INT and QUIT in a background job: ignored
                            // unless trapped, as bash without job control
+    b32      trapacts;     // some trap has had an action: BASH_COMMAND shows
     i32      intrap;       // running trap actions
     i32      trapbusy;     // DEBUG, ERR, RETURN actions running: not again
     b32      debugdone;    // the parent ran DEBUG for this stage's command

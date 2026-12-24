@@ -23,6 +23,8 @@ enum : i32 {
 
 static Builtin *findbuiltin(Shell *, Str name);
 static Builtin *tablebuiltin(Str name);
+static Builtin *builtinat(iz i);
+static iz       builtinindex(Builtin *);
 static Builtin *usablebuiltin(Shell *, Builtin *);
 static Rlimit   nofilelimit(Shell *);  // builtins.cpp
 static i32      runbuiltin(Shell *, Builtin *, Str *, iz, Arena);
@@ -4798,7 +4800,7 @@ static void runsimple(Shell *sh, Node *n, Arena scratch)
     // commands with assignments, and keeps the frame small (runsimple1's,
     // inlined here, is on every level of shell function recursion).
     Temps *tb = 0;
-    if (n->words && (isassignword(n->words) || sh->opt[O_KEYWORD])) {
+    if (n->words && n->plain!=PLAIN_ASSIGN && (isassignword(n->words) || sh->opt[O_KEYWORD])) {
         tb = alloc<Temps>(&scratch);
         escenter(sh, &tb->e);
         if (jmpset(tb->e.jmp)) {
@@ -4822,16 +4824,21 @@ static void runsimple(Shell *sh, Node *n, Arena scratch)
 
 // Does a command word name a builtin whose name[sub] arguments are
 // array references, bash's arrayvar_builtins?
-static b32 arrayvarbuiltin(Shell *sh, Str name)
+static b32 arrayvarname(Str name)
 {
     static Str names[] = {
         "declare", "let", "local", "printf", "read", "test", "[",
         "typeset", "unset", "wait",
     };
     for (iz i = 0; i < countof(names); i++) {
-        if (name == names[i]) return !!usablebuiltin(sh, tablebuiltin(name));
+        if (name == names[i]) return 1;
     }
     return 0;
+}
+
+static b32 arrayvarbuiltin(Shell *sh, Str name)
+{
+    return arrayvarname(name) && usablebuiltin(sh, tablebuiltin(name));
 }
 
 // Does bash bind a builtin's $_ through its temporary bindings, as a
@@ -5079,6 +5086,79 @@ static i32 keeptemp(Builtin *bi, Func *fn)
     return 2;
 }
 
+// What the parser can tell of a simple command for every time it runs
+// (Node.plain): it has no assignments or redirections, its name is
+// literal, and its arguments expand as any words do. 0 if not, else 1,
+// or 2 and up for the entry in builtins that has the name. Or it is
+// assignments alone.
+static void plaincmd(Node *n)
+{
+    Word *w = n->words;
+    if (w && isassignword(w)) {
+        for (; w && isassignword(w); w = w->next) {}
+        n->plain = w ? 0 : (i32)PLAIN_ASSIGN;
+        return;
+    } else if (!w) {
+        return;
+    }
+    Str   name = w->text;
+    if (n->redirs || !name.len || name[0]=='%' ||
+            (name!="[" && !literalword(name))) {
+        return;
+    }
+    if (name=="command" || name=="builtin" || name=="exec") return;
+    Builtin *b = tablebuiltin(name);
+    i32 nwords = 1;
+    b32 sub    = 0;  // an argument that may be an array reference
+    for (Word *r = w->next; r; r = r->next) {
+        nwords++;
+        sub |= find(r->text, "[") >= 0;
+        if (r->flags & W_COMPASSIGN) return;
+    }
+    if (b && sub && !(b->flags & B_DECL) && arrayvarname(name)) return;
+    n->nwords = nwords;
+    n->plain  = b ? (i32)builtinindex(b) + 2 : 1;
+}
+
+// simpleprep for a plain command with nothing special going on
+static b32 plainprep(Shell *sh, Node *n, Arena *a, Str *last, Str *who, Simple *c, b32 armed)
+{
+    Undo      *mark = sh->undo;
+    Slice<Str> argv = {allocraw<Str>(a, n->nwords), 1, n->nwords};
+    argv[0] = n->words->text;
+    Builtin *entry = n->plain>1 ? builtinat(n->plain-2) : 0;
+    Word    *args  = n->words->next;
+    if (entry && (entry->flags & (B_DECL|B_ASSIGN)) && usablebuiltin(sh, entry)) {
+        for (; args; args = args->next) {
+            Word one = *args;
+            one.next = 0;
+            i32 how = one.flags & W_ASSIGNMENT ? XW_NOSPLIT|XW_NOGLOB|XW_ASSIGN : 0;
+            argv = expandwords(sh, a, &one, how, argv);
+        }
+    } else if (args) {
+        argv = expandwords(sh, a, args, 0, argv);
+    }
+    *last = argv[argv.len-1];
+    *who  = argv[0];
+    c->argv     = argv;
+    c->compargs = {};
+    c->as       = 0;
+    c->nassign  = 0;
+    c->mark     = mark;
+    c->fn       = sh->funcs ? findfunc(sh, argv[0]) : 0;
+    c->bi       = usablebuiltin(sh, entry);
+    c->direct   = 0;
+    c->lastbg   = sh->lastbg;
+    c->forked   = 0;
+    c->stage    = 0;
+    c->special  = c->bi && (c->bi->flags & B_SPECIAL);
+    c->execonly = 0;
+    c->armed    = armed;
+    sh->exitwarned = (sh->exitwarned & 1) << 1;
+    sh->nullchild  = 0;
+    return 1;
+}
+
 // All that runsimple1 does before it runs a command, apart from its
 // frame: every level of shell function recursion passes through that.
 // It allocates in runsimple1's arena. False when nothing is left to run
@@ -5110,11 +5190,17 @@ static b32 simpleprep(Shell *sh, Node *n, Arena *a, Str *last, Str *who, Temps *
     sh->errline = n->line;
     sh->current = n;
     if (!sh->intrap) sh->cmdnode = n;  // in trap actions, what ran them
-    if (sh->traps && !debugdone) {
+    if (trapset(sh, TRAP_DEBUG) && !debugdone) {
         b32 skip = rundebugtrap(sh, *a);
         sh->line    = fnline(sh, n->line);
         sh->current = n;
         if (skip) return 0;
+    }
+
+    if (!LIBMODE && n->plain>0 && !n->redirs && !direct && !forked && !stage && !async &&
+            !asyncnull && !sh->opt[O_KEYWORD] && !sh->opt[O_XTRACE] &&
+            !sh->opt[O_POSIX]) {
+        return plainprep(sh, n, a, last, who, c, armed);
     }
 
     // Leading assignments, then the rest
@@ -6420,7 +6506,7 @@ static void execarithfor(Shell *sh, Node *n, Arena scratch)
     Word *step = test ? test->next : 0;
     // As with (( )), an arithmetic error fails the loop with status 1.
     // DEBUG runs before each of the three expressions, as in bash.
-    if (sh->traps) debugarithfor(sh, init, line, scratch);
+    if (sh->trapacts) debugarithfor(sh, init, line, scratch);
     if (!arithpart(sh, scratch, init)) {
         sh->status = 1;
         return;
@@ -6432,7 +6518,7 @@ static void execarithfor(Shell *sh, Node *n, Arena scratch)
         if (loopsafepoint(sh, it)) break;
         Arith r = {};
         sh->line = n->line;  // as bash, after the body's commands
-        if (sh->traps) debugarithfor(sh, test, n->line, it);
+        if (sh->trapacts) debugarithfor(sh, test, n->line, it);
         if (!arithpart(sh, it, test, &r)) status = 1;
         if (!r.ok || !r.value) break;
         execute(sh, n->b, it);
@@ -6440,7 +6526,7 @@ static void execarithfor(Shell *sh, Node *n, Arena scratch)
         if (sh->flow && loopflow(sh)) break;
         if (sh->exiting) break;
         sh->line = n->line;
-        if (sh->traps) debugarithfor(sh, step, n->line, it);
+        if (sh->trapacts) debugarithfor(sh, step, n->line, it);
         if (!arithpart(sh, it, step)) {
             status = 1;
             break;
@@ -6474,7 +6560,7 @@ static void execcase(Shell *sh, Node *n, Arena scratch)
 {
     sh->line    = n->line;
     sh->ctlline = n->line;
-    if (sh->traps && debugheader(sh, concat3(&scratch, "case ", n->words->text, " in "), n->line)) {
+    if (trapset(sh, TRAP_DEBUG) && debugheader(sh, concat3(&scratch, "case ", n->words->text, " in "), n->line)) {
         return;
     }
     if (sh->opt[O_XTRACE]) {

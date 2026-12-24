@@ -76,7 +76,7 @@ static void expansionerror(Shell *, Arena, Str msg, b32 internal = 0);
 static void reportederror(Shell *, Arena, Str msg, b32 posixends = 0);
 static void fatalerror(Shell *, Arena, Str msg);
 static Arith evalarith(Shell *, Arena *, Str);
-static Slice<Str> expandwords(Shell *, Arena *, Word *, i32 flags);
+static Slice<Str> expandwords(Shell *, Arena *, Word *, i32 flags, Slice<Str> = {});
 static Arith evalinteger(Shell *, Arena *, Str);
 static Arith arithraw(Shell *, Arena *, Str);
 static void checkstack(Shell *);
@@ -3493,9 +3493,9 @@ static i32 wordctx(Shell *sh, Word *w)
 
 // Expand a list of words into fields, with brace expansion, splitting
 // and pathname expansion as the flags allow.
-static Slice<Str> expandwords(Shell *sh, Arena *a, Word *words, i32 flags)
+// They go after those in out.
+static Slice<Str> expandwords(Shell *sh, Arena *a, Word *words, i32 flags, Slice<Str> out)
 {
-    Slice<Str> out = {};
     b32 braces = sh->opt[O_BRACEEXPAND] && !(flags & XW_NOBRACE);
     b32 split  = !(flags & XW_NOSPLIT);
     b32 doglob = !(flags & XW_NOGLOB) && !sh->opt[O_NOGLOB];
