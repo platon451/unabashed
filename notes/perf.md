@@ -581,7 +581,12 @@ b9 takes 20% less time, b13 20%, p5 about 40%, p6 12%, b1 7-10%.
 - Indexed arrays keep free room at both ends of their element block, and
   find consecutive indices directly from the first one. b18 (queue,
   reverse fill, 20,000 each): 1.89 to 0.44 s; b3 unchanged.
-- Open: `echo` in a substitution without a subshell.
+- `$(echo ...)` of literal words, quoted text and `"$name"` of a set
+  scalar now runs without a subshell (`plainecho`, src/exec.cpp). With
+  traps, jobs, `set -x`/`-v`, POSIX mode, `xpg_echo`, aliases or an
+  `echo` function it takes the old path. 400,000 of them in a loop:
+  0.66 to 0.38 s. Checked with 600 `tools/shgen` scripts: no
+  differences. `printf`, unquoted variables and `$1` are still open.
 
 ## Where the time goes
 

@@ -1841,6 +1841,97 @@ static void endcapture(Shell *sh, Capture *c, Arena scratch)
     }
 }
 
+// $(echo ...) that needs no subshell: literal and quoted words, and
+// "$name" of a set scalar, so that expanding them has no side effect
+// and cannot fail. Anything that could tell the difference declines.
+static b32 plainecho(Shell *sh, Arena *a, Str src, Str *out)
+{
+    iz i = 0;
+    while (i<src.len && src[i]==' ') i++;
+    if (src.len-i<4 || Str{src.data+i, 4}!="echo") return 0;
+    i += 4;
+    if (i<src.len && src[i]!=' ') return 0;
+    if (sh->trapacts || sh->jobs || sh->prettyprint || sh->dumpstrings ||
+            sh->opt[O_XTRACE] || sh->opt[O_VERBOSE] || sh->opt[O_NOEXEC] ||
+            sh->opt[O_POSIX] || sh->shopt[S_XPG_ECHO] ||
+            (sh->shopt[S_EXPAND_ALIASES] && sh->aliases) ||
+            !findbuiltin(sh, "echo") || (sh->funcs && findfunc(sh, "echo"))) {
+        return 0;
+    }
+    Arena tmp = *a;
+    Buf b(&tmp, 64);
+    b32 newline = 1, options = 1, first = 1;
+    for (;;) {
+        while (i<src.len && src[i]==' ') i++;
+        if (i == src.len) break;
+        if (options && src[i]=='-') {
+            if (src.len-i<2 || src[i+1]!='n' || (src.len-i>2 && src[i+2]!=' ')) {
+                return 0;
+            }
+            newline = 0;
+            i += 2;
+            continue;
+        }
+        // Only a literal first word tells that options have ended
+        if (options && (src[i]=='"' || src[i]=='\'')) {
+            if (src.len-i<2 || src[i+1]=='-' || src[i+1]=='$' || src[i+1]==src[i]) {
+                return 0;
+            }
+        }
+        options = 0;
+        if (!first) putbyte(&b, ' ');
+        first = 0;
+        while (i<src.len && src[i]!=' ') {
+            u8 c = src[i++];
+            if (c == '\'') {
+                for (;; i++) {
+                    if (i==src.len || src[i]=='\r' || src[i]=='\n') return 0;
+                    if (src[i] == '\'') break;
+                    putbyte(&b, src[i]);
+                }
+                i++;
+            } else if (c == '"') {
+                for (;;) {
+                    if (i == src.len) return 0;
+                    u8 d = src[i++];
+                    if (d == '"') break;
+                    if (d=='\\' || d=='`' || d=='\r' || d=='\n') return 0;
+                    if (d != '$') {
+                        putbyte(&b, d);
+                        continue;
+                    }
+                    b32 brace = i<src.len && src[i]=='{';
+                    i += brace;
+                    iz beg = i;
+                    while (i<src.len && (src[i]=='_' || digit(src[i]) ||
+                                         (u8)((src[i]|32)-'a')<26)) {
+                        i++;
+                    }
+                    if (i==beg || digit(src[beg])) return 0;
+                    Var *v = findvar(sh, Str{src.data+beg, i-beg});
+                    Value *val = v ? v->top : 0;
+                    if (!val || !val->str.data || val->arr || val->dyn ||
+                            val->hasnum || (val->attrs & V_NAMEREF)) {
+                        return 0;
+                    }
+                    if (brace && (i==src.len || src[i++]!='}')) return 0;
+                    print(&b, val->str);
+                }
+            } else if (digit(c) || (u8)((c|32)-'a')<26 || c=='_' || c=='.' ||
+                       c=='/' || c==':' || c==',' || c=='+' || c=='@' ||
+                       c=='%' || c=='=' || c=='-') {
+                putbyte(&b, c);
+            } else {
+                return 0;
+            }
+        }
+    }
+    if (newline) putbyte(&b, '\n');
+    *out = finish(&b);
+    *a = tmp;
+    return 1;
+}
+
 // Run a command substitution and return its output, without trailing
 // newlines. kind: 0 $(...), 1 `...`, 2 ${ ...; }.
 static Str runcapture(Shell *sh, Arena *a, Str src, b32 kind)
@@ -1855,6 +1946,13 @@ static Str runcapture(Shell *sh, Arena *a, Str src, b32 kind)
             sh->lexer->redirline = stale;
             sh->lexer->pst &= ~PST_COMPASSIGN;
         }
+    }
+    Str echoed;
+    if (kind==0 && plainecho(sh, a, src, &echoed)) {
+        sh->status = 0;
+        takeossigs(sh);
+        sigfatal(sh);
+        return capresult(sh, *a, echoed);
     }
     if (kind != 2) {
         Word *word = fileread(sh, a, src);
