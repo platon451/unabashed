@@ -572,17 +572,16 @@ b9 takes 20% less time, b13 20%, p5 about 40%, p6 12%, b1 7-10%.
 - Checked with 1500 `tools/shgen` scripts on the VOS against the build
   before: no differences. Not compared with bash 5.3 (no Docker).
 
-## Command substitutions: open (2026-12-24)
+## Command substitutions and array ends (2026-12-24)
 
-`compilecomsub` never keeps a one-line `$(...)`: it wants the parse to
-end at T_EOF, but the lexer gives a last line its newline, so the token
-is '\n'. Each pass parses the text twice for nothing. Accepting the
-newline, and remembering in `skipdollar` where the last eight scans
-ended, took `x=$(echo hi)` from 3091 to 1449 ns and `x=$(:)` from 2230
-to 1283. It also fails fixtures (line numbers, messages and freed text,
-such as t/exec 960, 986, 989, 1062, 1066, 1094), so it is not in. Not
-started: `echo` in a substitution without a subshell, and room at the
-front of arrays (b18).
+- `compilecomsub` never kept a one-line `$(...)`: it wanted the parse to
+  end at T_EOF, but the lexer gives a last line its newline. Fixed, only
+  for real subshells (not `${ ...; }`), and `skipdollar` remembers where
+  the last eight scans ended. `x=$(echo hi)` 3081 to 1452 ns (5b32ff0).
+- Indexed arrays keep free room at both ends of their element block, and
+  find consecutive indices directly from the first one. b18 (queue,
+  reverse fill, 20,000 each): 1.89 to 0.44 s; b3 unchanged.
+- Open: `echo` in a substitution without a subshell.
 
 ## Where the time goes
 
