@@ -149,6 +149,14 @@ struct ParseCache {
     Node *cmd;
 };
 
+// The text of an expansion that a scan for its end went through, from
+// the $ to the ) or } (skipdollar)
+struct ScanMemo {
+    i32 len;
+    u32 flags;
+    u8  text[120];
+};
+
 struct ArithVar {
     Str name;
     u64 hash;
@@ -184,6 +192,8 @@ struct Sched {
     MatchCache patterns[4], regex;
     iz nextpat;
     ParseCache comsub[8];
+    ScanMemo   scans[8];
+    u32        scannext;
     iz nextcomsub;
     ArithCache *arith;
     iz nextarith;

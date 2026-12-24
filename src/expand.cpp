@@ -283,6 +283,20 @@ static iz skipdollar(Shell *sh, Arena *a, Str s, iz i, b32 dquote = 0, b32 *ende
         if (ended) *ended = 0;
         return s.len;
     }
+    // The scan parses the text only to find its end, which is the same
+    // for the same text each time a loop comes by
+    Sched *sc    = sh->sched;
+    Str    rest  = cuthead(s, i);
+    u32    flags = 1 | !!dquote<<1 | !!sh->shopt[S_EXTGLOB]<<2 | !!sh->opt[O_POSIX]<<3 |
+                   !!sh->shopt[S_EXTQUOTE]<<4;
+    for (iz k = 0; k < countof(sc->scans); k++) {
+        ScanMemo *m = sc->scans + k;
+        if (m->flags==flags && startswith(rest, {m->text, m->len})) {
+            if (ended) *ended = 1;
+            return i + m->len;
+        }
+    }
+
     Lexer *L = newlexer(a, {});
     L->extglob = sh->shopt[S_EXTGLOB];
     L->posix   = sh->opt[O_POSIX];
@@ -298,7 +312,18 @@ static iz skipdollar(Shell *sh, Arena *a, Str s, iz i, b32 dquote = 0, b32 *ende
         if (deep)  *deep  = 1;
         return s.len;
     }
-    return skipexpansion(L, s, i, dquote, ended, failed);
+    b32 found = 0;
+    iz  e     = skipexpansion(L, s, i, dquote, &found, failed);
+    if (ended) *ended = found;
+    Str text = {s.data+i, e-i};
+    if (found && text.len<=(iz)sizeof(sc->scans[0].text) && find(text, "<<")<0) {
+        // A here-document's body can follow the end: not remembered
+        ScanMemo *m = sc->scans + sc->scannext++%countof(sc->scans);
+        m->len   = (i32)text.len;
+        m->flags = flags;
+        copybytes(m->text, text.data, text.len);
+    }
+    return e;
 }
 
 // Is the $((...)) from s[i] to s[e] arithmetic? Otherwise it is a
