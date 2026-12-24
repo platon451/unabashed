@@ -1496,7 +1496,7 @@ static void runjob(Shell *sh, SubJob *j, Arena scratch)
         sh->staleredir = j->stale;
         sh->oneshot    = 2;
         runsource(sh, j->src, "command substitution", scratch, 0, j->line,
-                  0, 0, j->comsub);
+                  0, 0, j->comsub ? 2 : 0);
         break;
     case SUB_FUNSUB:
         runsource(sh, j->src, sh->iname, scratch, 0, sh->line, 0, 0, 1);
@@ -7406,8 +7406,8 @@ static b32 compilecomsub(Shell *sh, ParseCache *c, Str src, u32 flags, i32 line)
     L->subshell      = sh->subshell;
     Parsed r = parseunit(L);
     if (r.status != PARSE_OK || !r.cmd || L->msgs || L->overflow ||
-            L->current != T_EOF || L->srcpos < L->src.len) {
-        return 0;
+            (L->current!=T_EOF && L->current!='\n') || L->srcpos < L->src.len) {
+        return 0;  // the newline is the one its last line is given
     }
     i32 endline   = L->lineno;
     i32 redirline = L->redirline;
@@ -7429,7 +7429,7 @@ static b32 compilecomsub(Shell *sh, ParseCache *c, Str src, u32 flags, i32 line)
 static i32 runsource1(Shell *sh, Str src, Str iname, Arena scratch, b32 reader, i32 line,
                       b32 (*fill)(void *, Lexer *), void *fillctx, b32 comsub, b32 hist)
 {
-    if (comsub && !reader && !fill && !hist &&
+    if (comsub==2 && !reader && !fill && !hist &&
             !sh->opt[O_VERBOSE] && !sh->opt[O_NOEXEC] &&
             !sh->prettyprint && !sh->dumpstrings &&
             !sh->staleredir && src.len > 0 && src.len <= 256) {
@@ -7463,6 +7463,18 @@ static i32 runsource1(Shell *sh, Str src, Str iname, Arena scratch, b32 reader, 
             if (hit) {
                 Lexer *outer     = sh->lexer;
                 Str    oname     = sh->iname;
+                // What runs must find a parse of its own, as when the text
+                // is parsed (errexittrap)
+                Lexer *own = newlexer(&scratch, {});
+                own->up       = outer!=sh->lexfloor ? outer : 0;
+                own->undo     = sh->undo;
+                own->subshell = sh->subshell;
+                own->posix    = sh->opt[O_POSIX];
+                own->extglob  = sh->shopt[S_EXTGLOB];
+                own->extquote = sh->shopt[S_EXTQUOTE];
+                own->utf8     = sh->utf8;
+                own->dstart   = sh->dstart;
+                sh->lexer     = own;
                 i32    oneshot   = sh->oneshot;
                 sh->oneshot      = 0;
                 i32    entryline = sh->line;
