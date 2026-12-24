@@ -229,6 +229,7 @@ static void settrap(Shell *sh, i32 idx, Str cmd)
     sh->traps[idx] = {};
     if (cmd.data) {
         sh->traps[idx] = sclone(sh->store, cmd);  // non-null even if empty
+        sh->trapacts  |= cmd.len > 0;
     }
     if (idx == TRAP_EXIT) {
         for (i32 sig = 1; sig < NSIGNAL; sig++) updatesigmode(sh, sig);

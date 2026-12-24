@@ -90,6 +90,8 @@ From its first runs (2026-11-24, 44,000 scripts against bash 5.3), not
 yet fixed. Each was confirmed by hand in the oracle container unless
 it says otherwise.
 
+- `K=1 export -p` lists the temporary K, which bash leaves out (seen
+  against Git Bash 5.3.15; `K=1 declare -px` likewise).
 - The words of a redirection bash applies in its child (a program's,
   a subshell's) have their side effects in the shell: an arithmetic
   assignment, `${x:=v}`, a `${ cmd; }`, and a `{a[i++]}` subscript.

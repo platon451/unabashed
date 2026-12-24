@@ -5564,6 +5564,9 @@ static Builtin *tablebuiltin(Str name)
     return 0;
 }
 
+static Builtin *builtinat(iz i)       { return builtins + i; }
+static iz builtinindex(Builtin *b)    { return b - builtins; }
+
 static Builtin *anybuiltin(Shell *sh, Str name)
 {
     Builtin *b = tablebuiltin(name);

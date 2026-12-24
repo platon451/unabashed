@@ -544,6 +544,34 @@ open as before. Medians in ms, `bash -c` without a console:
 - `t/win32/035` runs both ways (`-x`) against one expected output.
 - `[ -x file ]` still reads the file's first bytes.
 
+## Plain commands (2026-12-24)
+
+Most of a builtin's run was `simpleprep` finding out again what depends
+only on the command as written. The parser now notes it (`plaincmd`,
+`Node.plain`): no assignments or redirections, a literal name, its entry
+in `builtins`, or assignments alone. `plainprep` then expands the words
+and looks up only what can change: functions and `enable`. `set -x`,
+`set -k`, POSIX mode, pipeline stages, jobs and the library take the
+long way. ns per command in a loop, shell without a console:
+
+| Command | Before | After |
+|---|---:|---:|
+| `:` | 435 | 246 |
+| `x=1` | 434 | 327 |
+| `[ $y -lt 7 ]` | 1023 | 451 |
+| a function with `:` | 851 | 485 |
+| a function with `local a=1` | 1176 | 802 |
+| `echo hi` | 805 | 550 |
+| `if :; then :; fi` | 661 | 364 |
+
+b9 takes 20% less time, b13 20%, p5 about 40%, p6 12%, b1 7-10%.
+
+- A shell started with Ctrl-C ignored, as agents start it, has a trap
+  table without any action. It no longer prepares `BASH_COMMAND` for
+  each `for ((` part (`Shell.trapacts`).
+- Checked with 1500 `tools/shgen` scripts on the VOS against the build
+  before: no differences. Not compared with bash 5.3 (no Docker).
+
 ## Where the time goes
 
 The targets are bash.exe on Windows x64: startup, `bash.exe -c` latency
