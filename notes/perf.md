@@ -606,7 +606,8 @@ b9 takes 20% less time, b13 20%, p5 about 40%, p6 12%, b1 7-10%.
 - `main_win32.cpp` disables Windows background execution throttling
   (EcoQoS) at startup with `SetProcessInformation(ProcessPowerThrottling)`,
   resolved dynamically so XP still starts. Child programs do not inherit
-  it. Unmeasured on Windows; the busybox-w32 approach.
+  it. Unmeasured on Windows; the busybox-w32 approach. `bench/throttle.py`
+  compares a build with `-DNO_UNTHROTTLE`.
 
 ## Arithmetic element writes (2026-12-25)
 

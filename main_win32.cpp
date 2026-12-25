@@ -132,6 +132,7 @@ static Os *ctrlos;  // the one Os, for the console handler and os_oom
 // setting is not inherited by children. Windows 8 or later.
 static void unthrottle()
 {
+#ifndef NO_UNTHROTTLE  // for comparison: bench/throttle.py
     using SetProcessInformationFn = b32 (__stdcall *)(uz, i32, void *, i32);
     SetProcessInformationFn set = (SetProcessInformationFn)
         dynamic(u"kernel32.dll", "SetProcessInformation");
@@ -142,6 +143,7 @@ static void unthrottle()
         set(GetCurrentProcess(), 4 /* ProcessPowerThrottling */,
             state, sizeof(state));
     }
+#endif
 }
 
 static b32 __stdcall onctrl(u32 type)
