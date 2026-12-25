@@ -1,0 +1,52 @@
+# The shell and its VOS tests built by cl.exe, with GCC's build of the
+# same tests beside it, so that only differences count.
+name: msvc
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [msvc]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: msvc-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  msvc:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Build with cl.exe
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -prerelease -products * -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          mkdir results
+          cl 2>&1 | findstr Version
+          cmake -B build-msvc -G Ninja -DCMAKE_CXX_COMPILER=cl || exit /b 1
+          cmake --build build-msvc --target unabashed tests -- -k 0 >results\build.txt 2>&1
+          set status=%errorlevel%
+          findstr /r /c:"error" /c:"warning" results\build.txt
+          if not %status%==0 exit /b %status%
+          rem Without a CRT nothing runs dynamic initializers: there must be none
+          dumpbin /nologo /headers build-msvc\CMakeFiles\unabashed.dir\main_win32.cpp.obj >results\headers.txt
+          findstr /c:".CRT$X" results\headers.txt && exit /b 1
+          dumpbin /nologo /dependents build-msvc\unabashed.exe
+          build-msvc\unabashed.exe -c "echo $BASH_VERSION; x=$(echo sub); echo ${x^^}; (exit 3); echo $?"
+
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: msvc
+          path: |
+            results/
+            build-msvc/*.exe
+            build-msvc/*.pdb

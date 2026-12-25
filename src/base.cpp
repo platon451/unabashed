@@ -1,7 +1,7 @@
 // Foundation: types, arenas, strings, buffers, maps, sorting
 // This is free and unencumbered software released into the public domain.
 
-#if defined(_WIN32) && !defined(__x86_64__)
+#if defined(_WIN32) && !defined(__x86_64__) && !defined(_M_X64)
 #error unabashed requires Windows x64
 #endif
 static_assert(sizeof(void *) == 8, "unabashed requires 64-bit pointers");
@@ -15,6 +15,18 @@ using u64  = decltype(0ull);
 using iz   = decltype((u8 *)0 - (u8 *)0);
 using uz   = decltype(sizeof(0));
 using byte = decltype('0');
+
+// cl.exe itself, not clang-cl
+#ifndef UB_MSVC
+#  if defined(_MSC_VER) && !defined(__clang__)
+#    define UB_MSVC 1
+#  else
+#    define UB_MSVC 0
+#  endif
+#endif
+#if UB_MSVC
+#include "msvc.cpp"
+#endif
 
 #define assert(c)   while (!(c)) __builtin_unreachable()
 #define countof(a)  (iz)(sizeof(a) / sizeof(*(a)))
@@ -129,6 +141,15 @@ asm (
 );
 #define jmpset(b)   jmpsetasm(&(b))
 #define jmpback(b)  jmpbackasm(&(b))
+#elif UB_MSVC
+// Likewise for cl.exe, all registers that x64 Windows preserves
+// (msvc_amd64.asm), by the CRT's name, which tells cl.exe that the call
+// returns twice.
+struct JmpBuf { void *r[32]; };
+extern "C" i32 _setjmp(void *);
+extern "C" [[noreturn]] void jmpbackasm(void *);
+#define jmpset(b)   _setjmp((b).r)
+#define jmpback(b)  jmpbackasm((b).r)
 #else
 struct JmpBuf { void *r[5]; };
 #define jmpset(b)   __builtin_setjmp((b).r)

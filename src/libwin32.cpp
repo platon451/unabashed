@@ -113,9 +113,13 @@ struct Lib {
 // fiber at all: below 64 KiB (0, or 0x1E00 on a thread never one).
 static void *tebfiber()
 {
+#if UB_MSVC
+    return (void *)__readgsqword(0x20);
+#else
     void *f = 0;
     __asm volatile ("mov %%gs:0x20, %0" : "=r"(f));
     return f;
+#endif
 }
 
 // Only on a run's fiber: on the host's (perhaps a fiber of its own) the
