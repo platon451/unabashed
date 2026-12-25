@@ -23,8 +23,12 @@ on:
         description: Rounds, alternating binary order
         type: string
         default: '3'
+      gcc_flags:
+        description: Optimization flags for gcc
+        type: string
+        default: '-O2'
       clang_flags:
-        description: Extra clang++ optimization flags (GCC always uses -O2)
+        description: Optimization flags for clang++
         type: string
         default: '-O2'
 
@@ -89,6 +93,7 @@ jobs:
       - name: Build with GCC and clang
         shell: bash
         env:
+          GCC_FLAGS: ${{ inputs.gcc_flags }}
           CLANG_FLAGS: ${{ inputs.clang_flags }}
         run: |
           set -euo pipefail
@@ -108,7 +113,7 @@ jobs:
             echo "cpu:      ${PROCESSOR_IDENTIFIER-} x ${NUMBER_OF_PROCESSORS-}"
           } >results/info.txt
           cat results/info.txt
-          gcc -nostartfiles -fno-exceptions -O2 \
+          gcc -nostartfiles -fno-exceptions $GCC_FLAGS \
             -o "$root/gcc.exe" main_win32.cpp
           # Same flags with clang's MinGW target. First attempt: linking
           # uses w64devkit's sysroot and its ld; if this step fails, the
