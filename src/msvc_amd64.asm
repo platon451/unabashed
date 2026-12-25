@@ -1,5 +1,5 @@
-; The assembly half of the cl.exe build (msvc.cpp): x64 cl.exe has no
-; inline assembly, and the shell links no CRT.
+; The assembly of the cl.exe build (msvc.cpp), which has none inline, and
+; of the clang-cl build. The shell links no CRT.
 ;   $ ml64 -nologo -c src/msvc_amd64.asm
 ; This is free and unencumbered software released into the public domain.
 
@@ -11,9 +11,11 @@
 .code
 
 ; int _setjmp(void *buf): cl.exe knows the name, and compiles callers for
-; a function that returns twice. It calls one of the other names.
+; a function that returns twice. It calls the second name. The third is
+; for clang-cl.
 _setjmp PROC
 __intrinsic_setjmp LABEL PROC
+jmpsetasm LABEL PROC
         xor     eax, eax
         mov     [rcx+00h], rax
         mov     [rcx+08h], rbx
@@ -43,6 +45,7 @@ __intrinsic_setjmp LABEL PROC
         ret
 _setjmp ENDP
 PUBLIC __intrinsic_setjmp
+PUBLIC jmpsetasm
 
 ; void jmpbackasm(void *buf): return 1 from the _setjmp that filled buf.
 jmpbackasm PROC

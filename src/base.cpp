@@ -156,6 +156,15 @@ extern "C" i32 _setjmp(void *);
 extern "C" [[noreturn]] void jmpbackasm(void *);
 #define jmpset(b)   _setjmp((b).r)
 #define jmpback(b)  jmpbackasm((b).r)
+#elif defined(_MSC_VER)
+// clang-cl shares cl.exe's: its __builtin_setjmp stores the frame's
+// address, not the biased rbp of a Win64 frame, which __builtin_longjmp
+// then loads into rbp (seen in clang 22.1).
+struct JmpBuf { void *r[32]; };
+extern "C" [[gnu::returns_twice]] i32 jmpsetasm(void *);
+extern "C" [[noreturn]] void jmpbackasm(void *);
+#define jmpset(b)   jmpsetasm((b).r)
+#define jmpback(b)  jmpbackasm((b).r)
 #else
 struct JmpBuf { void *r[5]; };
 #define jmpset(b)   __builtin_setjmp((b).r)
