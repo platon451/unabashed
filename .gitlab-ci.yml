@@ -9,7 +9,7 @@
 # release. Its version comes from VERSION in src/version.cpp, and the
 # tarball names the commit it came from.
 
-image: ubuntu:latest
+image: debian:13-slim
 
 stages:
   - release
@@ -23,9 +23,11 @@ release:
     - if: '$CI_COMMIT_BRANCH'
       when: manual
   before_script:
+    # The -posix package provides the unversioned x86_64-w64-mingw32-*
+    # alternatives without also installing the win32 variant.
     - apt-get update
     - apt-get install -y --no-install-recommends git ca-certificates curl
-      g++-mingw-w64-x86-64 cmake ninja-build
+      g++-mingw-w64-x86-64-posix cmake ninja-build
   script:
     - |
       set -eu
