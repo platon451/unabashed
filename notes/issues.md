@@ -179,6 +179,12 @@ Left from the trap findings (Q56), each checked against bash 5.3:
   process N", N that pipeline's long-reaped process
   (`trap 'echo x' EXIT; : | :; echo $((1.5)) & wait`).
 
+- Arithmetic (found 2026-12-25, against bash 5.3 built on macOS):
+  `op=` evaluates the left side's subscript after the right side, so
+  `(( a[-1] >>= --a[9] ))` assigns the new a[9]; we assign the old last
+  element. `(( ~a[a[0]] ))` is a syntax error in bash; we evaluate it.
+  Under `set -a`, assigning an array element exports the array
+  (`declare -ax`); bash does not.
 
 ## The library
 
