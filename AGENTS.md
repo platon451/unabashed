@@ -18,7 +18,7 @@
 
 ## `bash.exe` performance
 
-Prioritize startup, `bash.exe -c` latency and script throughput while preserving Bash 5.3 behavior and MSYS path handling. Measure on Windows x64 in w64devkit from the repo root. Use the same compiler, flags and environment for both builds. `notes/perf.md` collects unmeasured ideas; `notes/m8.md` and `notes/shellbench.md` cover past measurements and rejected optimizations.
+Prioritize startup, `bash.exe -c` latency and script throughput while preserving Bash 5.3 behavior and MSYS path handling. Measure on Windows x64 in w64devkit from the repo root. Use the same compiler, flags and environment for both builds. Do not test `-O3` for `bash.exe` on either GCC or clang: it gave no consistent gain and slowed b8 under clang (+46%), so comparing it is not worth the runs. `notes/perf.md` collects unmeasured ideas; `notes/m8.md` and `notes/shellbench.md` cover past measurements and rejected optimizations.
 
 ### Script throughput
 
