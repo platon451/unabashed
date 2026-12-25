@@ -5565,18 +5565,19 @@ static b32 simpleprep(Shell *sh, Node *n, Arena *a, Str *last, Str *who, Temps *
         // POSIX mode.
         Word *cw = rest;
         while (cw && cw->text=="command" && sh->opt[O_POSIX]) cw = cw->next;
-        Builtin *b = !cw ? 0 : named && cw->text==first[0] ? usablebuiltin(sh, entry)
-                   : usablebuiltin(sh, tablebuiltin(cw->text));
+        b32 same = cw && named && cw->text==first[0];
+        Builtin *b = !cw ? 0 : usablebuiltin(sh, same ? entry : tablebuiltin(cw->text));
         Word *dw = cw;  // the declaration builtin's word
         decl = b && (b->flags & B_DECL);
         b32 asgn = b && (b->flags & (B_DECL|B_ASSIGN));
         while (cw && cw->text=="command") cw = cw->next;
-        b32 refs  = cw && arrayvarbuiltin(sh, cw->text);
+        // Without a "command" to pass over, b is already cw's builtin
+        b32 refs  = cw==dw ? b && arrayvarname(cw->text)
+                  : cw && arrayvarbuiltin(sh, cw->text);
         b32 unset = refs && cw->text=="unset";
         argv = first;
         if (!asgn && !refs && rest->next) {
-            Slice<Str> more = expandwords(sh, a, rest->next, 0);
-            for (iz i = 0; i < more.len; i++) argv = push(a, argv, more[i]);
+            argv = expandwords(sh, a, rest->next, 0, argv);
         }
         for (Word *w = asgn||refs ? rest->next : 0; w; w = w->next) {
             Word one2 = *w;
