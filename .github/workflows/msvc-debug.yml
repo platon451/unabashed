@@ -17,6 +17,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set +e
           gh run download 51863819528 -n msvc -D bin
           exe=$PWD/bin/build-msvc/tests.exe
           f=t/winvos/011-native-crlf.sh
