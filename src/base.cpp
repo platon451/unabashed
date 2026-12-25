@@ -265,7 +265,7 @@ struct Str {
         return data[i];
     }
 
-    bool operator==(Str s)
+    bool operator==(Str s) const
     {
         if (len != s.len) {
             return 0;
@@ -276,6 +276,11 @@ struct Str {
             if (data[i] != s.data[i]) return 0;
         }
         return 1;
+    }
+
+    bool operator!=(Str s) const
+    {
+        return !(*this == s);
     }
 };
 
