@@ -1,0 +1,248 @@
+# The shell and its VOS tests built by cl.exe, with GCC's build of the
+# same tests beside it, so that only differences count.
+name: msvc
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [msvc]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: msvc-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  msvc:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Build with cl.exe
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -prerelease -products * -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          mkdir results
+          cl 2>&1 | findstr Version
+          cmake -B build-msvc -G Ninja -DCMAKE_CXX_COMPILER=cl || exit /b 1
+          cmake --build build-msvc --target unabashed tests -- -k 0 >results\build.txt 2>&1
+          set status=%errorlevel%
+          findstr /r /c:"error" /c:"warning" results\build.txt
+          if not %status%==0 exit /b %status%
+          rem Without a CRT nothing runs dynamic initializers: there must be none
+          dumpbin /nologo /headers build-msvc\CMakeFiles\unabashed.dir\main_win32.cpp.obj >results\headers.txt
+          findstr /c:".CRT$X" results\headers.txt && exit /b 1
+          dumpbin /nologo /dependents build-msvc\unabashed.exe
+          build-msvc\unabashed.exe -c "echo $BASH_VERSION; x=$(echo sub); echo ${x^^}; (exit 3); echo $?"
+
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: msvc
+          path: |
+            results/
+            build-msvc/*.exe
+            build-msvc/*.pdb
+
+  gcc:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - name: Install w64devkit
+        id: kit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '2.12.1'
+          $archive = Join-Path $env:RUNNER_TEMP 'w64devkit.7z.exe'
+          Invoke-WebRequest -Uri "https://github.com/skeeto/w64devkit/releases/download/v$version/w64devkit-x64-$version.7z.exe" -OutFile $archive
+          & "$env:ProgramFiles\7-Zip\7z.exe" x $archive "-o$env:RUNNER_TEMP" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw '7-Zip could not extract w64devkit' }
+          "$env:RUNNER_TEMP\w64devkit\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Build
+        shell: pwsh
+        run: |
+          sh -c 'mkdir out
+          g++ -std=c++20 -nostartfiles -fno-exceptions -O2 -o out/unabashed.exe main_win32.cpp & a=$!
+          g++ -std=c++20 -g0 -Og -Wl,--stack,0x2000000 -o out/tests.exe main_test.cpp & b=$!
+          wait $a && wait $b'
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@v5
+        with:
+          name: gcc
+          path: out/
+
+  # The same fixtures through both; only what cl.exe's alone fails counts
+  vos:
+    needs: [msvc, gcc]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          path: bin
+      - name: VOS tests
+        shell: bash
+        run: |
+          mkdir -p results/shards
+          cl=bin/msvc/build-msvc/tests.exe gcc=bin/gcc/tests.exe
+          ls t/exec/*.sh t/parse/*.sh t/winvos/*.sh t/edit/*.ed >results/all.txt
+          split -n r/12 results/all.txt results/shards/s.
+          export cl gcc
+          # NAME SHARD: a batch, and if it hangs or dies its fixtures singly
+          cat >results/one.sh <<'EOF'
+          exe=${!1} log=results/$1-$2
+          files=
+          [ $2 = builtin ] || files=$(cat results/shards/s.$2)
+          timeout -k 5 60 $exe $files >$log.log 2>&1 </dev/null
+          st=$?
+          echo "$1 $2: status $st, ${SECONDS}s"
+          [ $st -le 1 ] && exit 0
+          [ $2 = builtin ] && { echo "FAIL builtin tests: status $st" >>$log.log; exit 0; }
+          : >$log.log
+          for f in $files; do
+              [ $SECONDS -gt 240 ] && { echo "FAIL $2: out of time at $f" >>$log.log; break; }
+              timeout -k 2 8 $exe $f >$log.tmp 2>&1 </dev/null
+              st=$?
+              cat $log.tmp >>$log.log
+              [ $st -gt 1 ] && echo "FAIL $f: status $st" >>$log.log
+          done
+          exit 0
+          EOF
+          for s in builtin $(ls results/shards | sed 's/^s\.//'); do
+              echo cl $s; echo gcc $s
+          done | xargs -P 3 -L 1 bash results/one.sh
+          for c in cl gcc; do
+              cat results/$c-*.log | tr -d '\r' | { grep -a '^FAIL' || true; } | sort >results/fail-$c.txt
+              echo "== $c: $(wc -l <results/fail-$c.txt) FAIL lines"
+          done
+          ran=$(cat results/cl-*.log | tr -d '\r' | awk '/^[0-9]+ specs,/ { n += $1 } END { print n+0 }')
+          echo "== cl.exe ran $ran of $(wc -l <results/all.txt) fixtures"
+          echo "== builtin, cl.exe"; tail -n 15 results/cl-builtin.log
+          echo "== only with cl.exe"
+          comm -23 results/fail-cl.txt results/fail-gcc.txt | tee results/only-cl.txt | head -80
+          [ ! -s results/only-cl.txt ] && [ $ran = $(wc -l <results/all.txt) ]
+      - uses: actions/upload-artifact@v5
+        if: ${{ always() }}
+        with:
+          name: vos
+          path: results/
+
+  win32:
+    needs: [msvc, gcc]
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [msvc, gcc]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          path: bin
+      - name: Install w64devkit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '2.12.1'
+          $archive = Join-Path $env:RUNNER_TEMP 'w64devkit.7z.exe'
+          Invoke-WebRequest -Uri "https://github.com/skeeto/w64devkit/releases/download/v$version/w64devkit-x64-$version.7z.exe" -OutFile $archive
+          & "$env:ProgramFiles\7-Zip\7z.exe" x $archive "-o$env:RUNNER_TEMP" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw '7-Zip could not extract w64devkit' }
+      # For cases 014, 015 and 022 alone; its host refuses some runners
+      - name: Get a full BusyBox
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'busybox'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $exe = Join-Path $dir 'busybox.exe'
+          Invoke-WebRequest 'https://frippery.org/files/busybox/busybox-w64-FRP-6354-g5f09fb446.exe' -OutFile $exe
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne '95343c871869cc0ab57ecec26b2f9af0370eb9c954f7e5ddd017163e4e0d09a0') {
+              Remove-Item $exe
+              throw 'BusyBox checksum mismatch'
+          }
+      - name: t/win32
+        shell: bash
+        run: |
+          set -o pipefail
+          export PATH="$(cygpath -u "$RUNNER_TEMP")/busybox:$(cygpath -u "$RUNNER_TEMP")/w64devkit/bin:$PATH"
+          mkdir -p C:/scratch/bin
+          exe=bin/gcc/unabashed.exe
+          [ ${{ matrix.side }} = msvc ] && exe=bin/msvc/build-msvc/unabashed.exe
+          cp "$exe" C:/scratch/bin/unabashed.exe
+          tests=$(ls t/win32/[0-9]*.sh)
+          if [ ! -e "$RUNNER_TEMP/busybox/busybox.exe" ]; then
+              echo "::warning::no full BusyBox: t/win32 014, 015 and 022 not run"
+              tests=$(ls t/win32/[0-9]*.sh | grep -vE '(014|015|022)-')
+          fi
+          sh t/win32/run -s C:/scratch/bin/unabashed.exe -x C:/scratch/ub-win $tests 2>&1 | tee win32.txt | tail -60
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: win32-${{ matrix.side }}
+          path: win32.txt
+
+  # Both on one runner, alternating; compare medians within a run only
+  bench:
+    needs: [msvc, gcc]
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          path: bin
+      - name: bench/run
+        shell: bash
+        env:
+          BENCH: b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b13 p1 p2 p3 p4 p5 p6
+        run: |
+          gcc=$(cygpath -m "$PWD/bin/gcc/unabashed.exe")
+          cl=$(cygpath -m "$PWD/bin/msvc/build-msvc/unabashed.exe")
+          ls -l "$gcc" "$cl"
+          for r in 1 2 3; do
+              sh bench/run "$gcc" "$cl"
+              sh bench/run "$cl" "$gcc"
+          done >bench.txt 2>&1
+          for r in 1 2 3 4 5; do for s in "$gcc" "$cl"; do
+              start=$(date +%s.%N)
+              for i in $(seq 100); do "$s" -c exit; done
+              end=$(date +%s.%N)
+              awk -v s="$s" -v a=$start -v b=$end 'BEGIN { printf "start %s %.2fs\n", s, (b-a) }'
+          done; done >>bench.txt
+          python - <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import re, statistics
+          t = {}
+          for line in open('bench.txt'):
+              if 'differs' in line: print(line.strip())
+              m = re.match(r'(\w+)\s+(.*?)\s+([\d.]+)s$', line)
+              if m:
+                  side = 'gcc' if '/bin/gcc/' in m[2] else 'cl'
+                  t.setdefault(m[1], {}).setdefault(side, []).append(float(m[3]))
+          print('| benchmark | gcc s | cl s | change |\n|---|---:|---:|---:|')
+          for name, v in t.items():
+              g, c = statistics.median(v['gcc']), statistics.median(v['cl'])
+              print('| %s | %.2f | %.2f | %+.0f%% |' % (name, g, c, (c-g)/g*100 if g else 0))
+          EOF
+          ! grep -q 'output differs' bench.txt
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: bench
+          path: bench.txt

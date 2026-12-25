@@ -10,7 +10,9 @@
 // heap that is poisoned and reset between runs, and output is captured.
 //
 // This is free and unencumbered software released into the public domain.
+#if !_MSC_VER
 #include <dirent.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +22,43 @@
 #endif
 #if __APPLE__
 #include <sys/mman.h>
+#endif
+#if _MSC_VER
+// Enough of dirent.h for vimport, which the Windows SDK lacks
+struct dirent { char *d_name; };
+struct DIR {
+    intptr_t           h;
+    struct _finddata_t data;
+    struct dirent      ent;
+    int                read;  // is data returned already?
+};
+
+static DIR *opendir(char const *path)
+{
+    char glob[4096];
+    snprintf(glob, sizeof(glob), "%s/*", path);
+    DIR *d = (DIR *)calloc(1, sizeof(DIR));
+    d->h = _findfirst(glob, &d->data);
+    if (d->h == -1) {
+        free(d);
+        return 0;
+    }
+    return d;
+}
+
+static struct dirent *readdir(DIR *d)
+{
+    if (d->read && _findnext(d->h, &d->data)) return 0;
+    d->read = 1;
+    d->ent.d_name = d->data.name;
+    return &d->ent;
+}
+
+static void closedir(DIR *d)
+{
+    _findclose(d->h);
+    free(d);
+}
 #endif
 #define EDIT_CHECK 1
 #define STORE_POISON 1

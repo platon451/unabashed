@@ -707,8 +707,14 @@ using PeRead = iz (*)(void *ctx, i64 off, u8 *buf, iz len);
 // Our own images carry this section, which pesniff recognizes. Only PE
 // names sections so (Mach-O would want "segment,section").
 #if _WIN32 && !UB_LIBRARY
+#if UB_MSVC
+#pragma section(".unabash", read)
+#pragma comment(linker, "/include:unabashedmark")
+extern "C" __declspec(allocate(".unabash")) char const unabashedmark[] = "unabashed";
+#else
 [[gnu::used, gnu::section(".unabash")]]
 static char const unabashedmark[] = "unabashed";
+#endif
 #endif
 
 static u32 peget(u8 *p, i32 n)
