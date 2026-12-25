@@ -424,6 +424,11 @@ Candidates, best first (1-5 done):
 
 Measured and not worth doing:
 
+- Measured 2026-12-25 on macOS arm64 (clang -O2; not Windows):
+  comparing names inline in `tablebuiltin` changed nothing (1M builtin
+  calls 0.081 s both ways); `${x/??/r}` costs about 80 ns over `${x#??}`
+  (PF_FIRST follow-up of item 1) and `$1` about 50 ns over a variable in
+  `$(( ))` (item 9).
 - 33-128 byte `memcpy`/`memset` with 16-byte overlapping stores: 8-30 ns
   faster per call in a microbenchmark, but no gain on b2, b3, b4 or b9
   (prototype, no self-calls in the disassembly).
