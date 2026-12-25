@@ -102,10 +102,16 @@ jobs:
           # uses w64devkit's sysroot and its ld; if this step fails, the
           # log shows which library or option is missing.
           sysroot=$(cygpath -m "$MINGW_SYSROOT")
+          # The core needs no C++ runtime or unwinder, and GCC's
+          # -nostartfiles link adds none, so clang must not add them:
+          # -nostdlib++ and -unwindlib=none. -lgcc still comes from
+          # GCC's library directory, which clang does not search.
+          libgcc_dir=$(cygpath -m "$(dirname "$(gcc -print-libgcc-file-name)")")
           # -std=c++20: clang's default is older than GCC 16's, which
           # defaults to C++20 (the code uses constinit).
           clang++ --target=x86_64-w64-windows-gnu --sysroot="$sysroot" \
-            -std=c++20 -nostartfiles -fno-exceptions -O2 \
+            -std=c++20 -nostartfiles -nostdlib++ -unwindlib=none \
+            -fno-exceptions -O2 -L"$libgcc_dir" \
             -o "$root/clang.exe" main_win32.cpp 2>&1 | tee results/clang-build.txt
           ls -l "$root/gcc.exe" "$root/clang.exe"
 
