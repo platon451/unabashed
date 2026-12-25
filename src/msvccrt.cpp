@@ -4,7 +4,7 @@
 // it is defined, so that these copy by plain loads and stores (cl.exe has
 // no type-based alias analysis, and x64 no alignment to keep).
 // This is free and unencumbered software released into the public domain.
-#pragma function(memcpy, memset, memcmp)
+#pragma function(memcpy, memmove, memset, memcmp)
 
 extern "C" i32 _fltused = 0;  // referenced by objects that use floating point
 

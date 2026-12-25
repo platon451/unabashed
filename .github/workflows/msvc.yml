@@ -50,3 +50,123 @@ jobs:
             results/
             build-msvc/*.exe
             build-msvc/*.pdb
+
+  gcc:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - name: Install w64devkit
+        id: kit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '2.12.1'
+          $archive = Join-Path $env:RUNNER_TEMP 'w64devkit.7z.exe'
+          Invoke-WebRequest -Uri "https://github.com/skeeto/w64devkit/releases/download/v$version/w64devkit-x64-$version.7z.exe" -OutFile $archive
+          & "$env:ProgramFiles\7-Zip\7z.exe" x $archive "-o$env:RUNNER_TEMP" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw '7-Zip could not extract w64devkit' }
+          "$env:RUNNER_TEMP\w64devkit\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Build
+        shell: pwsh
+        run: |
+          sh -c 'mkdir out
+          g++ -std=c++20 -nostartfiles -fno-exceptions -O2 -o out/unabashed.exe main_win32.cpp & a=$!
+          g++ -std=c++20 -g0 -Og -Wl,--stack,0x2000000 -o out/tests.exe main_test.cpp & b=$!
+          wait $a && wait $b'
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@v5
+        with:
+          name: gcc
+          path: out/
+
+  # The same fixtures through both; only what cl.exe's alone fails counts
+  vos:
+    needs: [msvc, gcc]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          path: bin
+      - name: VOS tests
+        shell: bash
+        run: |
+          mkdir -p results/shards
+          cl=bin/msvc/build-msvc/tests.exe gcc=bin/gcc/tests.exe
+          ls t/exec/*.sh t/parse/*.sh t/winvos/*.sh t/edit/*.ed >results/all.txt
+          split -n r/12 results/all.txt results/shards/s.
+          run() {  # NAME EXE SHARD
+              if [ -n "$3" ]; then
+                  "$2" $(cat "$3") >"results/$1-${3##*.}.log" 2>&1
+              else
+                  "$2" >"results/$1-builtin.log" 2>&1
+              fi
+              echo "$? $1 ${3##*.}" >>"results/status-$1-${3##*.}.txt"
+          }
+          export -f run
+          export cl gcc
+          { for s in "" results/shards/s.*; do
+              printf 'run cl "$cl" "%s"\0run gcc "$gcc" "%s"\0' "$s" "$s"
+          done; } | xargs -0 -P 4 -I{} bash -c '{}'
+          cat results/status-*.txt | grep -v '^[01] ' && echo "abnormal exits above"
+          for c in cl gcc; do
+              cat results/$c-*.log | tr -d '\r' | grep -a '^FAIL' | sort >results/fail-$c.txt
+              echo "== $c: $(wc -l <results/fail-$c.txt) FAIL lines"
+              cat results/$c-*.log | tr -d '\r' | grep -aE '(tests|specs),' 
+          done
+          echo "== only with cl.exe"
+          comm -23 results/fail-cl.txt results/fail-gcc.txt | tee results/only-cl.txt | head -60
+          [ ! -s results/only-cl.txt ] && ! grep -qv '^[01] ' results/status-cl-*.txt -h
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: vos
+          path: results/
+
+  win32:
+    needs: [msvc, gcc]
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [msvc, gcc]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          path: bin
+      - name: Install w64devkit and a full BusyBox
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '2.12.1'
+          $archive = Join-Path $env:RUNNER_TEMP 'w64devkit.7z.exe'
+          Invoke-WebRequest -Uri "https://github.com/skeeto/w64devkit/releases/download/v$version/w64devkit-x64-$version.7z.exe" -OutFile $archive
+          & "$env:ProgramFiles\7-Zip\7z.exe" x $archive "-o$env:RUNNER_TEMP" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw '7-Zip could not extract w64devkit' }
+          $dir = Join-Path $env:RUNNER_TEMP 'busybox'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $exe = Join-Path $dir 'busybox.exe'
+          Invoke-WebRequest 'https://frippery.org/files/busybox/busybox-w64-FRP-6354-g5f09fb446.exe' -OutFile $exe
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne '95343c871869cc0ab57ecec26b2f9af0370eb9c954f7e5ddd017163e4e0d09a0') { throw 'BusyBox checksum mismatch' }
+      - name: t/win32
+        shell: bash
+        run: |
+          set -o pipefail
+          export PATH="$(cygpath -u "$RUNNER_TEMP")/busybox:$(cygpath -u "$RUNNER_TEMP")/w64devkit/bin:$PATH"
+          mkdir -p C:/scratch/bin
+          exe=bin/gcc/unabashed.exe
+          [ ${{ matrix.side }} = msvc ] && exe=bin/msvc/build-msvc/unabashed.exe
+          cp "$exe" C:/scratch/bin/unabashed.exe
+          sh t/win32/run -s C:/scratch/bin/unabashed.exe -x C:/scratch/ub-win 2>&1 | tee win32.txt | tail -60
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: win32-${{ matrix.side }}
+          path: win32.txt
