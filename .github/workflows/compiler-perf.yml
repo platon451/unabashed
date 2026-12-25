@@ -1,0 +1,156 @@
+# Compiler comparison on a Windows runner. Run manually from the Actions
+# tab or with `gh workflow run compiler-perf --ref BRANCH`: builds the
+# checked-out commit once with the newest GCC from the pinned w64devkit
+# and once with the newest clang from the chocolatey LLVM package, using
+# the same -nostartfiles -fno-exceptions -O2 flags, then runs bench/run
+# on a small subset of benchmarks with the two binaries in alternating
+# order. Output checksums must match. The logs and a report.md are
+# uploaded as the compiler-perf artifact.
+#
+# Only one ref is built, so this compares compilers, not commits. Hosted
+# runners are shared VMs: compare within one run using the medians.
+
+name: compiler-perf
+
+on:
+  workflow_dispatch:
+    inputs:
+      bench:
+        description: BENCH entries for bench/run (kept small on purpose)
+        type: string
+        default: b1 b5 b6 b11
+      rounds:
+        description: Rounds, alternating binary order
+        type: string
+        default: '3'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v5
+
+      - name: Install w64devkit (GCC)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '2.12.1'
+          $archive = Join-Path $env:RUNNER_TEMP "w64devkit-$version.7z.exe"
+          $url = "https://github.com/skeeto/w64devkit/releases/download/v$version/w64devkit-x64-$version.7z.exe"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $dir = Join-Path $env:RUNNER_TEMP 'w64devkit'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $seven = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          if (-not (Test-Path $seven)) { $seven = '7z' }
+          & $seven x $archive "-o$dir" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw '7-Zip could not extract w64devkit' }
+          $gcc = Get-ChildItem -Path $dir -Filter gcc.exe -Recurse |
+            Select-Object -First 1
+          if (-not $gcc) { throw 'gcc.exe not found in w64devkit' }
+          "W64=$($gcc.DirectoryName)" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # w64devkit's sysroot holds the MinGW import libraries and CRT
+          # objects that clang needs for the same link as GCC.
+          $sysroot = Join-Path $gcc.Directory.Parent.FullName 'x86_64-w64-mingw32'
+          if (-not (Test-Path (Join-Path $sysroot 'lib\libkernel32.a'))) {
+            $sysroot = Get-ChildItem -Path $dir -Filter libkernel32.a -Recurse |
+              Select-Object -First 1 -ExpandProperty DirectoryName
+            $sysroot = Split-Path (Split-Path $sysroot)
+          }
+          "MINGW_SYSROOT=$sysroot" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install the newest LLVM (clang)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install llvm -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'choco could not install llvm' }
+          $clang = Get-Command clang++ -ErrorAction SilentlyContinue
+          if (-not $clang) {
+            $clang = Get-ChildItem 'C:\Program Files\LLVM\bin' -Filter clang++.exe |
+              Select-Object -First 1
+            $bin = $clang.DirectoryName
+          } else {
+            $bin = Split-Path $clang.Source
+          }
+          "LLVM_BIN=$bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build with GCC and clang
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$W64"):$(cygpath -u "$LLVM_BIN"):$PATH"
+          root=$(cygpath -m "$GITHUB_WORKSPACE")
+          mkdir results
+          {
+            echo "commit:   $(git rev-parse --short HEAD)"
+            echo "gcc:      $(gcc --version | head -n1)"
+            echo "clang:    $(clang++ --version | head -n1)"
+            echo "cpu:      ${PROCESSOR_IDENTIFIER-} x ${NUMBER_OF_PROCESSORS-}"
+          } >results/info.txt
+          cat results/info.txt
+          gcc -nostartfiles -fno-exceptions -O2 \
+            -o "$root/gcc.exe" main_win32.cpp
+          # Same flags with clang's MinGW target. First attempt: linking
+          # uses w64devkit's sysroot and its ld; if this step fails, the
+          # log shows which library or option is missing.
+          sysroot=$(cygpath -m "$MINGW_SYSROOT")
+          clang++ --target=x86_64-w64-windows-gnu --sysroot="$sysroot" \
+            -nostartfiles -fno-exceptions -O2 \
+            -o "$root/clang.exe" main_win32.cpp 2>&1 | tee results/clang-build.txt
+          ls -l "$root/gcc.exe" "$root/clang.exe"
+
+      - name: Run bench/run (GCC vs clang)
+        shell: bash
+        env:
+          BENCH: ${{ inputs.bench }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$ROUNDS" =~ ^[0-9]+$ && "$ROUNDS" -gt 0 ]]; then
+            echo "rounds must be a positive integer" >&2
+            exit 2
+          fi
+          export PATH="$(cygpath -u "$W64"):$PATH"
+          root=$(cygpath -m "$GITHUB_WORKSPACE")
+          # The runner's bench/run takes two shells; the labels in its
+          # output are the binary paths, so gcc is listed first.
+          BENCH="$BENCH" ROUNDS="$ROUNDS" sh bench/run \
+            "$root/gcc.exe" "$root/clang.exe" 2>&1 | tee results/bench-run.txt
+          if grep -qi 'mismatch' results/bench-run.txt; then
+            echo "output checksum mismatch between compilers" >&2
+            exit 1
+          fi
+
+      - name: Summarize
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '# Windows compiler comparison'
+            echo
+            echo '```'
+            cat results/info.txt 2>/dev/null || true
+            echo '```'
+            echo
+            echo '## bench/run, median seconds'
+            echo
+            echo '```'
+            grep -E '^[a-z]+[0-9]* ' results/bench-run.txt 2>/dev/null | tail -n 60 || true
+            echo '```'
+          } >results/report.md
+          cat results/report.md >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compiler-perf
+          path: results/
+          if-no-files-found: warn
