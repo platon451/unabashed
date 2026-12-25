@@ -5,7 +5,17 @@ name: msvc
 on:
   workflow_dispatch:
   push:
-    branches: [msvc]
+    branches: [msvc, perf]
+    paths:
+      - '**.cpp'
+      - '**.h'
+      - '**.asm'
+      - 't/**'
+      - 'tools/**'
+      - 'bench/**'
+      - 'cmake/**'
+      - CMakeLists.txt
+      - .github/workflows/msvc.yml
 
 permissions:
   contents: read
@@ -197,8 +207,10 @@ jobs:
           name: win32-${{ matrix.side }}
           path: win32.txt
 
-  # Both on one runner, alternating; compare medians within a run only
+  # Both on one runner, alternating; compare medians within a run only.
+  # Not on perf, whose own workflow measures it.
   bench:
+    if: github.ref != 'refs/heads/perf' || github.event_name == 'workflow_dispatch'
     needs: [msvc, gcc]
     runs-on: windows-latest
     timeout-minutes: 25
