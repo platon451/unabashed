@@ -153,6 +153,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $root = $env:GITHUB_WORKSPACE
+          # or find and sort resolve to the System32 programs
+          $env:PATH = "$(Split-Path $env:GITBASH);$env:PATH"
           python bench/bash_bench.py --repo $root --git $env:GITBASH `
             --shell "before=$root\bash-before.exe" --shell "after=$root\bash.exe" `
             --only git-lean,before,after --baseline before --runs 5 `
