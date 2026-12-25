@@ -74,3 +74,14 @@ build/tests.exe t/exec/100-param-default.sh
 - Run curated scripts only with `sh t/win32/run -s build/unabashed.exe -x C:/scratch/ub-win [TEST.sh...]`. Use a dedicated directory outside the repo and `%TEMP%`, never `/c/...`. `-x` repeats tests with XP I/O.
 - `t/win32` cases 014 and 015 need `busybox sh`. If the kit omits that applet, put a full BusyBox executable first on `PATH` when running the suite.
 - `t/msys/run` takes the same arguments. Set `GITBASH` to Git's `usr/bin/bash.exe` (the `bin/` launcher is unsuitable). These runs are not write-confined. VOS runs only `# vos` cases; use forward slashes in `t/msys/` paths so the runner detects them.
+
+## Tools
+
+- Pipe output through `head`, `tail`, or `grep` to reduce result size. Avoid `cat` on large files — use Read with offset/limit instead.
+
+## Sub-agents
+
+- Parallelize, and delegate as many tasks as possible to sub-agents. Start independent ones together in one message.
+- Sub-agents run on a smaller model and see none of the conversation, so give each a very precise prompt: the goal, exact file paths and line ranges, the commands to run, what to leave alone, what counts as done, and the exact format and length of the answer.
+- Give each sub-agent one narrow task. Never let two edit the same files at once, and do not run timings while others are busy.
+- Check their results before relying on them.
