@@ -1,12 +1,13 @@
 # On a vX.Y.Z tag, publish a GitHub release of that tag with its source
-# tarball, unabashed-X.Y.Z.tar.gz, attached. The tarball is the committed
-# tree (git archive), so it includes the man page, unabashed.1. The tag
-# must match the VERSION macro in src/version.cpp, and the release notes
-# are the annotated tag's message.
+# tarball, unabashed-X.Y.Z.tar.gz, and the x64 Windows shell, bash.exe,
+# attached. The tarball is the committed tree (git archive), so it includes
+# the man page, unabashed.1. The tag must match the VERSION macro in
+# src/version.cpp, and the release notes are the annotated tag's message.
 #
 # The workflow can also be run manually on any branch to build and upload
-# its source tarball without publishing a release. Its version comes from
-# VERSION in src/version.cpp, and the tarball names the commit it came from.
+# its source tarball and bash.exe without publishing a release. Its version
+# comes from VERSION in src/version.cpp, and the tarball names the commit it
+# came from.
 
 name: release
 
@@ -20,7 +21,30 @@ permissions:
   contents: write
 
 jobs:
+  windows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # history and tags, for git describe
+
+      - name: Build bash.exe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64
+          cmake -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw64.cmake
+          cmake --build build --target unabashed
+          test -f build/unabashed.exe
+          cp build/unabashed.exe bash.exe
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: bash-exe
+          path: bash.exe
+          compression-level: 0
+
   release:
+    needs: windows
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -65,6 +89,11 @@ jobs:
           path: ${{ env.TARBALL }}
           compression-level: 0
 
+      - uses: actions/download-artifact@v5
+        with:
+          name: bash-exe
+          path: .
+
       - name: Create release
         if: github.event_name == 'push'
         env:
@@ -72,6 +101,6 @@ jobs:
         run: |
           # the annotated tag's message (sans subject and signature)
           git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME" >notes.md
-          gh release create "$GITHUB_REF_NAME" "$TARBALL" \
+          gh release create "$GITHUB_REF_NAME" "$TARBALL" bash.exe \
               --verify-tag --notes-file notes.md \
               --title "unabashed ${GITHUB_REF_NAME#v}"
