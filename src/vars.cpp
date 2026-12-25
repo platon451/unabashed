@@ -833,6 +833,10 @@ enum : i32 {  // setvar flags
     SV_EXPORT   = 1<<10, // also mark V_EXPORT
     SV_ELEMENT  = 1<<11, // an element or list assignment: set -a leaves it
     SV_ASSCALAR = 1<<12, // setelem for a scalar assignment to element 0
+    // set -a exports no array through declare name=v, and no indexed one
+    // through arithmetic
+    SV_ARRAYSTAYS = 1<<13,
+    SV_ARITH      = 1<<14,
 };
 
 static void varchanged(Shell *, Str name);
@@ -1459,7 +1463,10 @@ static b32 setelem(Shell *sh, Arena scratch, Str name, i64 idx, Str key, Str val
         aput(st, arr, idx, sclone(st, value));
     }
     arr->isset = 1;
-    assigned(sh, val, name, flags & SV_ASSCALAR ? flags : flags|SV_ELEMENT);
+    b32 stays  = (flags & SV_ARRAYSTAYS) ||
+                 ((flags & SV_ARITH) && !(val->attrs & V_ASSOC));
+    b32 scalar = (flags & SV_ASSCALAR) && !stays;
+    assigned(sh, val, name, scalar ? flags : flags|SV_ELEMENT);
     return 1;
 }
 

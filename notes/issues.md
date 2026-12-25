@@ -183,6 +183,12 @@ Left from the trap findings (Q56), each checked against bash 5.3:
   is a syntax error when the expression also holds `~`, `$` or a backquote,
   as in `$(( a[a[0]] + $x ))`: expanding the expression backslashes the
   inner brackets. `let` and `declare -i` are not affected. We evaluate it.
+- Arithmetic (found 2026-12-25, accepted): after `(( a[-3]++ ))` on an
+  unset `declare -i a` reports a bad subscript, bash has also dropped the
+  `-i` attribute. We keep it.
+- Arithmetic (found 2026-12-25): for `(( b[--j]++ ))` or `op=` with a
+  subscript below the start, bash evaluates the subscript again for the
+  assignment, so `j` ends one lower than ours.
 
 ## The library
 

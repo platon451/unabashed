@@ -8,6 +8,9 @@ e=1; e[1]=2; s=(1); s=7; t=1; t+=(2); declare -p e s t
 u=(1); u[1]=5; declare -A h=([a]=1); declare -a q=(1); declare -p u h q
 declare -i i=1; printf -v p %s z; declare -p i p
 f() { local -a l=(1); local m; m=(2); declare -p l m; }; f
+declare -a b c d; ((b++)); let c=1; declare d=1; ((n2=1)); declare -p b c d n2
+declare -a f g; f=1; read g <<<2; declare -p f g
+declare -A j=([0]=1) k=([0]=1); ((j++)); declare k=2; declare -p j k
 set +a
 export v=1; v=(3); declare -p v
 a=(1 2 3); ((a[-1]>>=--a[9])); echo ${!a[@]}: ${a[@]}

@@ -548,7 +548,7 @@ static Str arithset(void *ctx, ArithRef *ref, i64 value, Arena *a)
         }
         return {};
     }
-    if (!setvarint(c->sh, *a, ref->name, value, SV_QUIET)) {
+    if (!setvarint(c->sh, *a, ref->name, value, SV_QUIET|SV_ARITH)) {
         Value *t = lookup(c->sh, ref->name);
         if (!t || !(t->attrs & V_READONLY)) return {};  // reported
         // under set -e bash's err_readonly ends the shell at once
