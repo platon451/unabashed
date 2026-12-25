@@ -417,6 +417,9 @@ static b32  lib_handle(Os *, uz h, b32 counted);
 static void lib_unhandle(Os *, uz h);
 static b32  lib_hard(Os *);
 static u8  *lib_ahead(Os *, iz cap);
+#if !UB_LIBRARY
+static u8 *lib_ahead(Os *, iz) { return 0; }  // never called: see api.cpp
+#endif
 static void lib_unahead(Os *, u8 *buf, iz cap);
 static void lib_spawnlock(Os *, b32 lock);
 static void lib_spawned(Os *, uz proc, i64 pid, u64 sigign, b32 shared, b32 injob);

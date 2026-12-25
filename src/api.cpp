@@ -660,6 +660,16 @@ enum : i32 { E_HOST = 1<<16, NHOSTERR = 16 };
 static Str     lib_hosttext(i32 err);
 static i32     lib_hosterrno(i32 err);
 
+#if !UB_LIBRARY
+// The core calls these only under if constexpr (LIBMODE), which the
+// program build discards. Clang still checks those calls and wants a
+// definition for each static function, so the program build defines
+// them as stand-ins that are never called.
+static Str lib_hosttext(i32) { return {}; }
+static Str lib_root(Os *) { return {}; }
+static u64 lib_ttybits(Os *) { return 0; }
+#endif
+
 // The trace hook's (libhooks.cpp): lib_tracing says whether the host
 // wants it. lib_tracestart is simple command key starting in frame (its
 // argv expanded, in shell level, kind 1 builtin, 2 function, 3 program),
