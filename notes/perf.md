@@ -661,6 +661,9 @@ profiles miss. All on macOS arm64 (clang -O2), not yet on Windows.
   quoted text (`*" "*`) missed the prefix and suffix shortcuts.
   `startext` searches for the text instead: 338 -> 98 ns on a 75-byte
   line (an empty loop is 80), 228 -> 4 us on 120 KB.
+- `push` is inline except for growing: commands with nine arguments
+  0.092 -> 0.069 s per 600k, `[ ]` tests 7% and function calls 2-3%
+  faster, string operations unchanged; the binary is 17 KB smaller.
 - Open: `${a[@]:i:n}` and `${@:i:n}` list everything before slicing
   (250 us at 40,000 elements); `a=("${a[@]}" x)` copies the array where
   `a+=(x)` would do; `${#s}` in UTF-8 decodes each character (62 us for

@@ -548,20 +548,26 @@ struct Slice {
 };
 
 template<typename T>
-static Slice<T> push(Arena *a, Slice<T> s, T v)
+[[gnu::noinline]] static Slice<T> pushgrow(Arena *a, Slice<T> s)
 {
-    if (s.len == s.cap) {
-        if (!s.data || (byte *)(s.data+s.cap) != a->beg) {
-            T *data = allocraw<T>(a, s.cap);
-            for (iz i = 0; i < s.len; i++) {
-                data[i] = s.data[i];
-            }
-            s.data = data;
+    if (!s.data || (byte *)(s.data+s.cap) != a->beg) {
+        T *data = allocraw<T>(a, s.cap);
+        for (iz i = 0; i < s.len; i++) {
+            data[i] = s.data[i];
         }
-        iz extend = s.cap ? s.cap : 8;
-        alloc<T>(a, extend);
-        s.cap += extend;
+        s.data = data;
     }
+    iz extend = s.cap ? s.cap : 8;
+    alloc<T>(a, extend);
+    s.cap += extend;
+    return s;
+}
+
+// Inline but for growing: every argument of every command comes here.
+template<typename T>
+[[gnu::always_inline]] static inline Slice<T> push(Arena *a, Slice<T> s, T v)
+{
+    if (s.len == s.cap) s = pushgrow(a, s);
     s.data[s.len++] = v;
     return s;
 }
