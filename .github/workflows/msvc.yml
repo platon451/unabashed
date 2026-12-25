@@ -85,7 +85,7 @@ jobs:
   vos:
     needs: [msvc, gcc]
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v5
@@ -99,30 +99,39 @@ jobs:
           cl=bin/msvc/build-msvc/tests.exe gcc=bin/gcc/tests.exe
           ls t/exec/*.sh t/parse/*.sh t/winvos/*.sh t/edit/*.ed >results/all.txt
           split -n r/12 results/all.txt results/shards/s.
-          run() {  # NAME EXE SHARD
-              if [ -n "$3" ]; then
-                  "$2" $(cat "$3") >"results/$1-${3##*.}.log" 2>&1
-              else
-                  "$2" >"results/$1-builtin.log" 2>&1
-              fi
-              echo "$? $1 ${3##*.}" >>"results/status-$1-${3##*.}.txt"
-          }
-          export -f run
           export cl gcc
-          { for s in "" results/shards/s.*; do
-              printf 'run cl "$cl" "%s"\0run gcc "$gcc" "%s"\0' "$s" "$s"
-          done; } | xargs -0 -P 4 -I{} bash -c '{}'
-          cat results/status-*.txt | grep -v '^[01] ' && echo "abnormal exits above"
+          # NAME SHARD: a batch, and if it hangs or dies its fixtures singly
+          cat >results/one.sh <<'EOF'
+          exe=${!1} log=results/$1-$2
+          files=
+          [ $2 = builtin ] || files=$(cat results/shards/s.$2)
+          timeout -k 5 60 $exe $files >$log.log 2>&1 </dev/null
+          st=$?
+          echo "$1 $2: status $st, ${SECONDS}s"
+          [ $st -le 1 ] && exit
+          [ $2 = builtin ] && { echo "FAIL builtin tests: status $st" >>$log.log; exit; }
+          : >$log.log
+          for f in $files; do
+              [ $SECONDS -gt 240 ] && { echo "FAIL $2: out of time at $f" >>$log.log; break; }
+              timeout -k 2 8 $exe $f >$log.tmp 2>&1 </dev/null
+              st=$?
+              cat $log.tmp >>$log.log
+              [ $st -gt 1 ] && echo "FAIL $f: status $st" >>$log.log
+          done
+          EOF
+          for s in builtin $(ls results/shards | sed 's/^s\.//'); do
+              echo cl $s; echo gcc $s
+          done | xargs -P 3 -L 1 bash results/one.sh
           for c in cl gcc; do
               cat results/$c-*.log | tr -d '\r' | grep -a '^FAIL' | sort >results/fail-$c.txt
               echo "== $c: $(wc -l <results/fail-$c.txt) FAIL lines"
-              cat results/$c-*.log | tr -d '\r' | grep -aE '(tests|specs),' 
           done
+          echo "== builtin, cl.exe"; tail -n 15 results/cl-builtin.log
           echo "== only with cl.exe"
-          comm -23 results/fail-cl.txt results/fail-gcc.txt | tee results/only-cl.txt | head -60
-          [ ! -s results/only-cl.txt ] && ! grep -qv '^[01] ' results/status-cl-*.txt -h
+          comm -23 results/fail-cl.txt results/fail-gcc.txt | tee results/only-cl.txt | head -80
+          [ ! -s results/only-cl.txt ]
       - uses: actions/upload-artifact@v5
-        if: ${{ !cancelled() }}
+        if: ${{ always() }}
         with:
           name: vos
           path: results/
@@ -141,7 +150,7 @@ jobs:
       - uses: actions/download-artifact@v5
         with:
           path: bin
-      - name: Install w64devkit and a full BusyBox
+      - name: Install w64devkit
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -150,11 +159,20 @@ jobs:
           Invoke-WebRequest -Uri "https://github.com/skeeto/w64devkit/releases/download/v$version/w64devkit-x64-$version.7z.exe" -OutFile $archive
           & "$env:ProgramFiles\7-Zip\7z.exe" x $archive "-o$env:RUNNER_TEMP" -y | Out-Null
           if ($LASTEXITCODE -ne 0) { throw '7-Zip could not extract w64devkit' }
+      # For cases 014, 015 and 022 alone; its host refuses some runners
+      - name: Get a full BusyBox
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           $dir = Join-Path $env:RUNNER_TEMP 'busybox'
           New-Item -ItemType Directory -Force $dir | Out-Null
           $exe = Join-Path $dir 'busybox.exe'
           Invoke-WebRequest 'https://frippery.org/files/busybox/busybox-w64-FRP-6354-g5f09fb446.exe' -OutFile $exe
-          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne '95343c871869cc0ab57ecec26b2f9af0370eb9c954f7e5ddd017163e4e0d09a0') { throw 'BusyBox checksum mismatch' }
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne '95343c871869cc0ab57ecec26b2f9af0370eb9c954f7e5ddd017163e4e0d09a0') {
+              Remove-Item $exe
+              throw 'BusyBox checksum mismatch'
+          }
       - name: t/win32
         shell: bash
         run: |
@@ -164,7 +182,12 @@ jobs:
           exe=bin/gcc/unabashed.exe
           [ ${{ matrix.side }} = msvc ] && exe=bin/msvc/build-msvc/unabashed.exe
           cp "$exe" C:/scratch/bin/unabashed.exe
-          sh t/win32/run -s C:/scratch/bin/unabashed.exe -x C:/scratch/ub-win 2>&1 | tee win32.txt | tail -60
+          tests=$(ls t/win32/[0-9]*.sh)
+          if [ ! -e "$RUNNER_TEMP/busybox/busybox.exe" ]; then
+              echo "::warning::no full BusyBox: t/win32 014, 015 and 022 not run"
+              tests=$(ls t/win32/[0-9]*.sh | grep -vE '/(014|015|022)-')
+          fi
+          sh t/win32/run -s C:/scratch/bin/unabashed.exe -x C:/scratch/ub-win $tests 2>&1 | tee win32.txt | tail -60
       - uses: actions/upload-artifact@v5
         if: ${{ !cancelled() }}
         with:
