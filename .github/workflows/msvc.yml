@@ -108,8 +108,8 @@ jobs:
           timeout -k 5 60 $exe $files >$log.log 2>&1 </dev/null
           st=$?
           echo "$1 $2: status $st, ${SECONDS}s"
-          [ $st -le 1 ] && exit
-          [ $2 = builtin ] && { echo "FAIL builtin tests: status $st" >>$log.log; exit; }
+          [ $st -le 1 ] && exit 0
+          [ $2 = builtin ] && { echo "FAIL builtin tests: status $st" >>$log.log; exit 0; }
           : >$log.log
           for f in $files; do
               [ $SECONDS -gt 240 ] && { echo "FAIL $2: out of time at $f" >>$log.log; break; }
@@ -118,6 +118,7 @@ jobs:
               cat $log.tmp >>$log.log
               [ $st -gt 1 ] && echo "FAIL $f: status $st" >>$log.log
           done
+          exit 0
           EOF
           for s in builtin $(ls results/shards | sed 's/^s\.//'); do
               echo cl $s; echo gcc $s
@@ -185,7 +186,7 @@ jobs:
           tests=$(ls t/win32/[0-9]*.sh)
           if [ ! -e "$RUNNER_TEMP/busybox/busybox.exe" ]; then
               echo "::warning::no full BusyBox: t/win32 014, 015 and 022 not run"
-              tests=$(ls t/win32/[0-9]*.sh | grep -vE '/(014|015|022)-')
+              tests=$(ls t/win32/[0-9]*.sh | grep -vE '(014|015|022)-')
           fi
           sh t/win32/run -s C:/scratch/bin/unabashed.exe -x C:/scratch/ub-win $tests 2>&1 | tee win32.txt | tail -60
       - uses: actions/upload-artifact@v5

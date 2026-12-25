@@ -1,0 +1,40 @@
+# Temporary: where does cl.exe's build hang in t/winvos/011?
+name: msvc-debug
+on:
+  push:
+    branches: [msvc]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  hang:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 51863819528 -n msvc -D bin
+          exe=$PWD/bin/build-msvc/tests.exe
+          f=t/winvos/011-native-crlf.sh
+          total=$(wc -l <$f)
+          for n in $(seq 12 $total); do
+              { echo '# personality: native'; sed -n "11p;${n}p" $f; } >one.sh
+              timeout -k 1 3 $exe --run --personality native one.sh >o.txt 2>&1 </dev/null
+              st=$?
+              [ $st = 124 ] && { echo "line $n alone hangs:"; sed -n "${n}p" $f; }
+          done
+          $exe --run --personality native $f >full.txt 2>&1 </dev/null & 
+          sleep 3
+          tail -c 600 full.txt
+          pid=$(tasklist //fi "imagename eq tests.exe" //fo csv //nh | head -1 | cut -d, -f2 | tr -d '"')
+          cdb="/c/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe"
+          ls -l "$cdb"
+          for i in 1 2 3; do
+              timeout 60 "$cdb" -pv -p $pid -y "$(cygpath -w $PWD/bin/build-msvc)" -lines -c ".lines -e; ~0s; r; kL 12; kn 40; .frame 0; dv /V; u @rip-40 L40; qd" 2>&1 | grep -v '^ModLoad' | head -170
+              [ $i = 1 ] || break
+          done
+          taskkill //f //im tests.exe || true
