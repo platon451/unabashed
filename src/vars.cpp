@@ -1647,7 +1647,10 @@ static b32 setvarint(Shell *sh, Arena scratch, Str name, i64 num, i32 flags = 0)
             return 1;
         }
     }
-    return setvar(sh, scratch, name, fmti64(&scratch, num), flags);
+    // Format first: the order of argument evaluation is unspecified, and
+    // setvar's copy of scratch must not allocate over the text
+    Str text = fmti64(&scratch, num);
+    return setvar(sh, scratch, name, text, flags);
 }
 
 // Set attributes on the visible binding, creating it unset if needed.
