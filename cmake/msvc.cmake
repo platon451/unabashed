@@ -1,10 +1,13 @@
-# The cl.exe build: unabashed, and tests with the target check. From an
-# x64 Native Tools prompt:
+# The cl.exe and clang-cl builds: unabashed, and tests with the target
+# check. From an x64 Native Tools prompt, with clang-cl for cl likewise:
 #
-#   cmake -B build-msvc -G Ninja -DCMAKE_CXX_COMPILER=cl
+#   cmake -B build-msvc -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl
 #   cmake --build build-msvc --target unabashed check
 #
 # This is free and unencumbered software released into the public domain.
+if(NOT CMAKE_ASM_MASM_COMPILER)
+  set(CMAKE_ASM_MASM_COMPILER ml64)
+endif()
 enable_language(ASM_MASM)
 
 set(CMAKE_CXX_STANDARD_LIBRARIES "")
@@ -15,12 +18,19 @@ foreach(type IN ITEMS "" _DEBUG _RELEASE _RELWITHDEBINFO _MINSIZEREL)
   set(CMAKE_CXX_FLAGS${type} "")
 endforeach()
 
-# /Zc:enumTypes: enumerators beyond 32 bits, as GCC. /GS-: its cookie
-# needs the CRT. /utf-8: the sources' encoding. Off: unary minus on
-# unsigned (C4146), and b32 mixed with bool (C4805, C4806).
-set(MSVC_FLAGS /nologo /std:c++20 /permissive- /utf-8 /O2 /GR- /GS- /Zi /bigobj
-    /Zc:enumTypes /Zc:threadSafeInit- /Zc:preprocessor /W3
-    /wd4146 /wd4805 /wd4806)
+# /GS-: its cookie needs the CRT. /utf-8: the sources' encoding.
+set(MSVC_FLAGS /nologo /std:c++20 /utf-8 /O2 /GR- /GS- /Zi
+    /Zc:threadSafeInit- /W3)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+  # /Zc:enumTypes: enumerators beyond 32 bits, as GCC. Off: unary minus
+  # on unsigned (C4146), and b32 mixed with bool (C4805, C4806).
+  list(APPEND MSVC_FLAGS /permissive- /bigobj /Zc:enumTypes /Zc:preprocessor
+       /wd4146 /wd4805 /wd4806)
+else()
+  # clang makes a loop over UTF-16 a call to wcslen, which only a CRT has
+  list(APPEND MSVC_FLAGS -fno-builtin-wcslen -Wno-unused-function
+       -Wno-unneeded-internal-declaration)
+endif()
 
 add_custom_target(describe
   COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}

@@ -1,5 +1,5 @@
-# The shell and its VOS tests built by cl.exe, with GCC's build of the
-# same tests beside it, so that only differences count.
+# The shell and its VOS tests built by cl.exe and by clang-cl, with GCC's
+# build of the same tests beside them, so that only differences count.
 name: msvc
 
 on:
@@ -26,22 +26,31 @@ concurrency:
 
 jobs:
   msvc:
+    name: build (${{ matrix.cc }})
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [cl, clang-cl]
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
-      - name: Build with cl.exe
+      - name: Build
         shell: cmd
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -prerelease -products * -property installationPath`) do set "VS=%%i"
           call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           mkdir results
+          rem Visual Studio's own clang-cl, not the image's separate LLVM
+          set "PATH=%VS%\VC\Tools\Llvm\x64\bin;%PATH%"
+          where ${{ matrix.cc }}
           cl 2>&1 | findstr Version
-          cmake -B build-msvc -G Ninja -DCMAKE_CXX_COMPILER=cl || exit /b 1
+          clang-cl --version
+          cmake -B build-msvc -G Ninja -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cc }} || exit /b 1
           cmake --build build-msvc --target unabashed tests -- -k 0 >results\build.txt 2>&1
           set status=%errorlevel%
           findstr /r /c:"error" /c:"warning" results\build.txt
@@ -55,7 +64,7 @@ jobs:
       - uses: actions/upload-artifact@v5
         if: ${{ !cancelled() }}
         with:
-          name: msvc
+          name: ${{ matrix.cc }}
           path: |
             results/
             build-msvc/*.exe
@@ -91,7 +100,7 @@ jobs:
           name: gcc
           path: out/
 
-  # The same fixtures through both; only what cl.exe's alone fails counts
+  # The same fixtures through all; only what GCC's build passes counts
   vos:
     needs: [msvc, gcc]
     runs-on: windows-latest
@@ -106,10 +115,11 @@ jobs:
         shell: bash
         run: |
           mkdir -p results/shards
-          cl=bin/msvc/build-msvc/tests.exe gcc=bin/gcc/tests.exe
+          cl=$PWD/bin/cl/build-msvc/tests.exe gcc=$PWD/bin/gcc/tests.exe
+          clangcl=$PWD/bin/clang-cl/build-msvc/tests.exe
           ls t/exec/*.sh t/parse/*.sh t/winvos/*.sh t/edit/*.ed >results/all.txt
           split -n r/12 results/all.txt results/shards/s.
-          export cl gcc
+          export cl clangcl gcc
           # NAME SHARD: a batch, and if it hangs or dies its fixtures singly
           cat >results/one.sh <<'EOF'
           exe=${!1} log=results/$1-$2
@@ -131,18 +141,22 @@ jobs:
           exit 0
           EOF
           for s in builtin $(ls results/shards | sed 's/^s\.//'); do
-              echo cl $s; echo gcc $s
+              echo cl $s; echo clangcl $s; echo gcc $s
           done | xargs -P 3 -L 1 bash results/one.sh
-          for c in cl gcc; do
+          for c in cl clangcl gcc; do
               cat results/$c-*.log | tr -d '\r' | { grep -a '^FAIL' || true; } | sort >results/fail-$c.txt
               echo "== $c: $(wc -l <results/fail-$c.txt) FAIL lines"
           done
-          ran=$(cat results/cl-*.log | tr -d '\r' | awk '/^[0-9]+ specs,/ { n += $1 } END { print n+0 }')
-          echo "== cl.exe ran $ran of $(wc -l <results/all.txt) fixtures"
-          echo "== builtin, cl.exe"; tail -n 15 results/cl-builtin.log
-          echo "== only with cl.exe"
-          comm -23 results/fail-cl.txt results/fail-gcc.txt | tee results/only-cl.txt | head -80
-          [ ! -s results/only-cl.txt ] && [ $ran = $(wc -l <results/all.txt) ]
+          all=$(wc -l <results/all.txt)
+          status=0
+          for c in cl clangcl; do
+              ran=$(cat results/$c-*.log | tr -d '\r' | awk '/^[0-9]+ specs,/ { n += $1 } END { print n+0 }')
+              echo "== $c: ran $ran of $all fixtures; $(tail -n 1 results/$c-builtin.log)"
+              comm -23 results/fail-$c.txt results/fail-gcc.txt >results/only-$c.txt
+              head -80 results/only-$c.txt
+              [ ! -s results/only-$c.txt ] && [ $ran = $all ] || status=1
+          done
+          exit $status
       - uses: actions/upload-artifact@v5
         if: ${{ always() }}
         with:
@@ -156,7 +170,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [msvc, gcc]
+        side: [cl, clang-cl, gcc]
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v5
@@ -192,8 +206,8 @@ jobs:
           set -o pipefail
           export PATH="$(cygpath -u "$RUNNER_TEMP")/busybox:$(cygpath -u "$RUNNER_TEMP")/w64devkit/bin:$PATH"
           mkdir -p C:/scratch/bin
-          exe=bin/gcc/unabashed.exe
-          [ ${{ matrix.side }} = msvc ] && exe=bin/msvc/build-msvc/unabashed.exe
+          exe=bin/${{ matrix.side }}/build-msvc/unabashed.exe
+          [ -e $exe ] || exe=bin/gcc/unabashed.exe
           cp "$exe" C:/scratch/bin/unabashed.exe
           tests=$(ls t/win32/[0-9]*.sh)
           if [ ! -e "$RUNNER_TEMP/busybox/busybox.exe" ]; then
@@ -207,7 +221,7 @@ jobs:
           name: win32-${{ matrix.side }}
           path: win32.txt
 
-  # Both on one runner, alternating; compare medians within a run only.
+  # All on one runner, in rotation; compare medians within a run only.
   # Not on perf, whose own workflow measures it.
   bench:
     if: github.ref != 'refs/heads/perf' || github.event_name == 'workflow_dispatch'
@@ -226,13 +240,15 @@ jobs:
           BENCH: b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b13 p1 p2 p3 p4 p5 p6
         run: |
           gcc=$(cygpath -m "$PWD/bin/gcc/unabashed.exe")
-          cl=$(cygpath -m "$PWD/bin/msvc/build-msvc/unabashed.exe")
-          ls -l "$gcc" "$cl"
-          for r in 1 2 3; do
-              sh bench/run "$gcc" "$cl"
-              sh bench/run "$cl" "$gcc"
+          cl=$(cygpath -m "$PWD/bin/cl/build-msvc/unabashed.exe")
+          clangcl=$(cygpath -m "$PWD/bin/clang-cl/build-msvc/unabashed.exe")
+          ls -l "$gcc" "$cl" "$clangcl"
+          for r in 1 2; do
+              sh bench/run "$gcc" "$cl" "$clangcl"
+              sh bench/run "$cl" "$clangcl" "$gcc"
+              sh bench/run "$clangcl" "$gcc" "$cl"
           done >bench.txt 2>&1
-          for r in 1 2 3 4 5; do for s in "$gcc" "$cl"; do
+          for r in 1 2 3 4 5; do for s in "$gcc" "$cl" "$clangcl"; do
               start=$(date +%s.%N)
               for i in $(seq 100); do "$s" -c exit; done
               end=$(date +%s.%N)
@@ -245,12 +261,13 @@ jobs:
               if 'differs' in line: print(line.strip())
               m = re.match(r'(\w+)\s+(.*?)\s+([\d.]+)s$', line)
               if m:
-                  side = 'gcc' if '/bin/gcc/' in m[2] else 'cl'
+                  side = re.search(r'/bin/(gcc|cl|clang-cl)/', m[2])[1]
                   t.setdefault(m[1], {}).setdefault(side, []).append(float(m[3]))
-          print('| benchmark | gcc s | cl s | change |\n|---|---:|---:|---:|')
+          print('| benchmark | gcc s | cl s | | clang-cl s | |\n|---|---:|---:|---:|---:|---:|')
           for name, v in t.items():
-              g, c = statistics.median(v['gcc']), statistics.median(v['cl'])
-              print('| %s | %.2f | %.2f | %+.0f%% |' % (name, g, c, (c-g)/g*100 if g else 0))
+              g, c, k = (statistics.median(v[s]) for s in ('gcc', 'cl', 'clang-cl'))
+              pct = lambda x: '%+.0f%%' % ((x-g)/g*100 if g else 0)
+              print('| %s | %.2f | %.2f | %s | %.2f | %s |' % (name, g, c, pct(c), k, pct(k)))
           EOF
           ! grep -q 'output differs' bench.txt
       - uses: actions/upload-artifact@v5
