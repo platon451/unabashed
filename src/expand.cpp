@@ -1345,7 +1345,9 @@ static Param getelems(X *x, Str name, Str sub, b32 length)
         r.list  = 1;
         r.star  = sub=="*";
         r.array = 1;
-        if (arr) {
+        if (arr && length) {
+            r.ln = acount(arr);  // only counted: no list
+        } else if (arr) {
             AList l = alist(x->a, arr, 0);
             r.lv = l.vals;
             r.li = l.idx;

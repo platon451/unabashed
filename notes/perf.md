@@ -648,6 +648,19 @@ b9 takes 20% less time, b13 20%, p5 about 40%, p6 12%, b1 7-10%.
   when that cannot say. OSVTABLE_VERSION 15. The library still lists.
   Not timed yet on Windows.
 
+## Costs that grow with the data (2026-12-25)
+
+Timing idioms at two sizes, against bash 5.3, finds what per-command
+profiles miss. All on macOS arm64 (clang -O2), not yet on Windows.
+
+- `${#a[@]}` built a list of every element to count them, so
+  `for ((i=0;i<${#a[@]};i++))` was quadratic: 20,000 elements 0.76 ->
+  0.008 s.
+- Open: `${a[@]:i:n}` and `${@:i:n}` list everything before slicing
+  (250 us at 40,000 elements); `a=("${a[@]}" x)` copies the array where
+  `a+=(x)` would do; `${#s}` in UTF-8 decodes each character (62 us for
+  120 KB).
+
 ## Where the time goes
 
 The targets are bash.exe on Windows x64: startup, `bash.exe -c` latency
