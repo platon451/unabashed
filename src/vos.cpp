@@ -2040,6 +2040,22 @@ enum : i32 { VCWDMAX = 258 };
 
 // Directory entries in creation order, as a fresh tmpfs lists them, or
 // in Windows mode in NTFS's order.
+static Dirent *vos_list(Os *, Arena *, Str, i32 *);
+
+static Str vos_casename(Os *os, Arena *a, Str dir, Str name)
+{
+    Arena tmp = *a;
+    i32   err = 0;
+    for (Dirent *d = vos_list(os, &tmp, dir, &err); d; d = d->next) {
+        if (d->name.len==name.len && equalfold(d->name, name)) {
+            u8 *p = allocraw<u8>(a, name.len);
+            copybytes(p, d->name.data, name.len);
+            return {p, name.len};
+        }
+    }
+    return {};
+}
+
 static Dirent *vos_list(Os *os, Arena *a, Str dir, i32 *err)
 {
     Vos *v = osvos(os);
@@ -4540,6 +4556,7 @@ static OsVtable const vosvtable = {
     .access     = vos_access,
     .mkdir      = vos_mkdir,
     .utime      = vos_utime,
+    .casename   = vos_casename,
 };
 
 static OsIds os_ids(Os *)

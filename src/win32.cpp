@@ -4125,6 +4125,28 @@ static Dirent *plt_list(Os *os, Arena *a, Str dir, i32 *err)
     return head;
 }
 
+static Str plt_casename(Os *os, Arena *a, Str dir, Str name)
+{
+    for (iz i = 0; i < name.len; i++) {
+        u8 c = name[i];  // a pattern would match some other name
+        if (c=='*' || c=='?' || c=='<' || c=='>' || c=='"') return {};
+    }
+    flushw(os);
+    Arena tmp  = *a;
+    Str   sep  = dir.len && dir[dir.len-1]=='/' ? Str() : Str("/");
+    Str16 w    = widepath(&tmp, concat3(&tmp, dir, sep, name));
+    FindData fd = {};
+    uz h = FindFirstFileExW(w.data, FindExInfoBasic, &fd, FindExSearchNameMatch,
+                            0, 0);
+    if (h == INVALID_HANDLE_VALUE) return {};  // or before Windows 7
+    FindClose(h);
+    iz len = 0;
+    for (; len<countof(fd.name) && fd.name[len]; len++) {}
+    Str found = fromwide(a, fd.name, len);
+    // A short (8.3) name finds its long one, which is not what was asked
+    return found.len==name.len && equalfold(found, name) ? found : Str{};
+}
+
 // Look up a variable in a "NAME=value" list, case-insensitively.
 static Str envget(Str *env, iz nenv, Str name)
 {
@@ -5551,5 +5573,6 @@ static constexpr OsVtable pltvtable = {
     .access     = plt_access,
     .mkdir      = plt_mkdir,
     .utime      = plt_utime,
+    .casename   = plt_casename,
 };
 

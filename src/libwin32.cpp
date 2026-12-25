@@ -553,6 +553,12 @@ static Dirent *liblist(Os *os, Arena *a, Str dir, i32 *err)
     return *err ? 0 : plt_list(os, a, dir, err);
 }
 
+// The host is asked of listings (liblist), so cd lists there
+static Str libcasename(Os *, Arena *, Str, Str)
+{
+    return {};
+}
+
 static i32 libclose(Os *os, Handle h)
 {
     if (!owned((Lib *)os, (uz)h)) {
@@ -901,6 +907,7 @@ static constexpr OsVtable libtable(OsVtable t)
     t.rename     = librename;
     t.stat       = libstat;
     t.list       = liblist;
+    t.casename   = libcasename;
     t.close      = libclose;
     t.dup        = libdup;
     t.tty        = libtty;

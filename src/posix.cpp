@@ -1018,6 +1018,11 @@ static b32 plt_isatty(Os *, Handle h)
     return isatty((i32)h);
 }
 
+static Str plt_casename(Os *, Arena *, Str, Str)
+{
+    return {};  // only native Windows paths ask
+}
+
 static Dirent *plt_list(Os *os, Arena *a, Str dir, i32 *err)
 {
     flushw(os);
@@ -2395,6 +2400,7 @@ static constexpr OsVtable pltvtable = {
     .access     = plt_access,
     .mkdir      = plt_mkdir,
     .utime      = plt_utime,
+    .casename   = plt_casename,
 };
 
 

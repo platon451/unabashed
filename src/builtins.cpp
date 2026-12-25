@@ -2651,7 +2651,14 @@ static Str diskcase(Shell *sh, Arena *a, Str path)
         Str comp = span(out.data+i, out.data+e);
         Str dir  = takehead(out, i);
         if (comp!="." && comp!="..") {
-            Arena   t    = *a;
+            Arena t     = *a;
+            Str   found = LIBMODE || sh->pathmode==PM_MSYS ? Str{}
+                        : os_casename(sh->os, &t, absolute(sh, &t, dir), comp);
+            if (found.len == comp.len) {
+                copybytes(comp.data, found.data, comp.len);
+                i = e;
+                continue;
+            }
             i32     derr = 0;
             Dirent *list = pathlist<W_CDPATH>(sh, &t, dir, &derr);
             for (Dirent *d = list; d; d = d->next) {

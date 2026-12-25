@@ -636,6 +636,13 @@ b9 takes 20% less time, b13 20%, p5 about 40%, p6 12%, b1 7-10%.
   one call and reuses the builtin it looked up: 600,000 such commands,
   122 to 107 ms.
 
+## Native cd (2026-12-25)
+
+- Item 8: `diskcase` asks `os_casename` for each component's stored
+  spelling (one `FindFirstFileExW` of the name) and lists the parent only
+  when that cannot say. OSVTABLE_VERSION 15. The library still lists.
+  Not timed yet on Windows.
+
 ## Where the time goes
 
 The targets are bash.exe on Windows x64: startup, `bash.exe -c` latency

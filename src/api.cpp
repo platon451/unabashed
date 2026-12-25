@@ -467,6 +467,10 @@ static Tty     os_tty(Os *, Handle in, Handle out, i32 how);
 static b32     os_con(Os *, Handle out, ConOp *);
 // Directory entries in the platform's order, or null with *err set.
 static Dirent *os_list(Os *, Arena *, Str dir, i32 *err);
+// The spelling a directory dir holds for name, matched ignoring case,
+// without listing the directory. Null where the platform cannot say,
+// and the caller lists instead.
+static Str     os_casename(Os *, Arena *, Str dir, Str name);
 // The shell has entered directory dir (native form, as Spawn.cwd will
 // name it). A platform whose programs inherit a directory rather than
 // a name (POSIX) may hold it open, so that a program later started in
@@ -715,7 +719,8 @@ static void    lib_traceend(Os *, Arena, void *key, i32 status, b32 retracted);
 // 12: os_stat accepts ST_NOEXEC independently of the follow bit
 // 13: Spawn.detach
 // 14: os_mkdir, os_utime and Spawn.cygwin
-enum : i32 { OSVTABLE_VERSION = 14 };
+// 15: os_casename
+enum : i32 { OSVTABLE_VERSION = 15 };
 
 struct OsVtable {
     i32 version;  // the OSVTABLE_VERSION it implements
@@ -780,6 +785,7 @@ struct OsVtable {
     decltype(os_access)     *access;
     decltype(os_mkdir)      *mkdir;
     decltype(os_utime)      *utime;
+    decltype(os_casename)   *casename;
 };
 // Entry point, called by the platform after it fills in OsInfo. Given a
 // table of another OSVTABLE_VERSION, it writes a message to std[2]

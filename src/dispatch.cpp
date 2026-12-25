@@ -141,6 +141,11 @@ static b32 os_con(Os *os, Handle out, ConOp *op)
     return osvtable(os)->con(os, out, op);
 }
 
+static Str os_casename(Os *os, Arena *a, Str dir, Str name)
+{
+    return osvtable(os)->casename(os, a, dir, name);
+}
+
 static Dirent *os_list(Os *os, Arena *a, Str dir, i32 *err)
 {
     return osvtable(os)->list(os, a, dir, err);
