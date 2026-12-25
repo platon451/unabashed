@@ -23,23 +23,15 @@ permissions:
 jobs:
   windows:
     runs-on: ubuntu-latest
-    container: debian:13-slim
     steps:
-      - name: Install cross-compiler
-        run: |
-          # The -posix package provides the unversioned x86_64-w64-mingw32-*
-          # alternatives without also installing the win32 variant.
-          apt-get update
-          apt-get install -y --no-install-recommends \
-              ca-certificates cmake git \
-              g++-mingw-w64-x86-64-posix ninja-build
-
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0  # history and tags, for git describe
 
       - name: Build bash.exe
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64
           cmake -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw64.cmake
           cmake --build build --target unabashed
           test -f build/unabashed.exe
