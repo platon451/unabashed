@@ -463,7 +463,14 @@ static Str arithget(void *ctx, ArithRef *ref, b32 *isset, Arena *a)
         if (!assoc && !allsub(ref->sub)) {
             // Evaluate an indexed subscript once: the assignment that
             // may follow (a[RANDOM%6]++) reuses this index
-            ref->sub = fmti64(a, arithsubindex(c, x, a, ref->sub));
+            i64 idx = arithsubindex(c, x, a, ref->sub);
+            // and, as bash, the element a negative one counted to here,
+            // however the array grows before the assignment
+            v = lookup(c->sh, ref->name);
+            if (idx<0 && v && v->arr && !v->dyn && idx+amax(v->arr)+1>=0) {
+                idx += amax(v->arr) + 1;
+            }
+            ref->sub = fmti64(a, idx);
         }
         if (assoc && !c->rawsub && openquote(ref->sub)) {
             // As bash: reported (twice) and read as unset

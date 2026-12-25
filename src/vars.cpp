@@ -831,6 +831,8 @@ enum : i32 {  // setvar flags
     SV_ATDEPTH  = 1<<8,  // the binding at function depth flags>>16
     SV_NOHOOK   = 1<<9,  // no variable hook: the caller runs its own
     SV_EXPORT   = 1<<10, // also mark V_EXPORT
+    SV_ELEMENT  = 1<<11, // an element or list assignment: set -a leaves it
+    SV_ASSCALAR = 1<<12, // setelem for a scalar assignment to element 0
 };
 
 static void varchanged(Shell *, Str name);
@@ -892,7 +894,9 @@ static Str assignedvalue(Shell *sh, Arena *scratch, u32 attrs, Str old, Str valu
 
 static void assigned(Shell *sh, Value *val, Str name, i32 flags = 0)
 {
-    if (sh->opt[O_ALLEXPORT] || (flags & SV_EXPORT)) {
+    // As bash, set -a exports what a scalar assignment sets, not what an
+    // element or list assignment creates
+    if ((sh->opt[O_ALLEXPORT] && !(flags & SV_ELEMENT)) || (flags & SV_EXPORT)) {
         val->attrs |= V_EXPORT;
         if (dyncellular(val->dyn)) {
             if (flags & SV_EXPORT) sh->envvalid &= ~((u32)1 << val->dyn);
@@ -1455,7 +1459,7 @@ static b32 setelem(Shell *sh, Arena scratch, Str name, i64 idx, Str key, Str val
         aput(st, arr, idx, sclone(st, value));
     }
     arr->isset = 1;
-    assigned(sh, val, name, flags);
+    assigned(sh, val, name, flags & SV_ASSCALAR ? flags : flags|SV_ELEMENT);
     return 1;
 }
 
@@ -1520,7 +1524,7 @@ static b32 setvar(Shell *sh, Arena scratch, Str name, Str value, i32 flags = 0)
     if (val->attrs & V_NOASSIGN) return 1;
     if (val->arr || val->dyn==DYN_BASH_ALIASES || val->dyn==DYN_BASH_CMDS) {
         // BASH_ALIASES=v defines the alias 0, as bash's assign_aliasvar
-        return setelem(sh, scratch, name, 0, "0", value, flags|SV_FORCE);
+        return setelem(sh, scratch, name, 0, "0", value, flags|SV_FORCE|SV_ASSCALAR);
     }
     // Plain += can fill the unused tail of an owned store block. Stay
     // in its size class: sfreestr infers the class from the new length.
@@ -1553,7 +1557,7 @@ static b32 setvar(Shell *sh, Arena scratch, Str name, Str value, i32 flags = 0)
         if (!val) return 0;
         if (val->attrs & V_NOASSIGN) return 1;
         if (val->arr) {
-            flags = (flags & ~SV_APPEND) | SV_FORCE;
+            flags = (flags & ~SV_APPEND) | SV_FORCE | SV_ASSCALAR;
             return setelem(sh, scratch, name, 0, "0", value, flags);
         }
     }

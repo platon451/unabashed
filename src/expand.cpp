@@ -4247,7 +4247,7 @@ static b32 assigncompound(Shell *sh, Arena scratch, Str name, Str body, i32 flag
             setelem(sh, scratch, name, ind, {}, it.val, eflags|(it.append ? SV_APPEND : 0));
             ind = (i64)((u64)ind + 1);
         }
-        assigned(sh, assignslot(sh, scratch, name, flags|SV_FORCE), name, flags);
+        assigned(sh, assignslot(sh, scratch, name, flags|SV_FORCE), name, flags|SV_ELEMENT);
         return 1;
     }
 
@@ -4361,7 +4361,7 @@ static b32 assigncompound(Shell *sh, Arena scratch, Str name, Str body, i32 flag
         val->arr = dst;
     }
     dst->isset = 1;
-    assigned(sh, val, name, flags);
+    assigned(sh, val, name, flags|SV_ELEMENT);
     if (failed) compoundfail(sh);
     return 1;
 }
