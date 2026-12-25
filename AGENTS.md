@@ -85,3 +85,8 @@ build/tests.exe t/exec/100-param-default.sh
 - Sub-agents run on a smaller model and see none of the conversation, so give each a very precise prompt: the goal, exact file paths and line ranges, the commands to run, what to leave alone, what counts as done, and the exact format and length of the answer.
 - Give each sub-agent one narrow task. Never let two edit the same files at once, and do not run timings while others are busy.
 - Check their results before relying on them.
+
+## Commits
+
+- Write short commit messages: a one-line subject, plus at most a few lines of body when the reason is not obvious.
+- Do not add `Co-Authored-By` or other attribution lines, including ones for Claude or any model.
