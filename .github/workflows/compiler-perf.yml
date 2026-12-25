@@ -18,7 +18,7 @@ on:
       bench:
         description: BENCH entries for bench/run (kept small on purpose)
         type: string
-        default: b1 b5 b6 b11
+        default: b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16 b17 b18 p1 p2 p3 p4 p5 p6
       rounds:
         description: Rounds, alternating binary order
         type: string
@@ -88,6 +88,12 @@ jobs:
           set -euo pipefail
           export PATH="$(cygpath -u "$W64"):$(cygpath -u "$LLVM_BIN"):$PATH"
           root=$(cygpath -m "$GITHUB_WORKSPACE")
+          # what b14 and b15 need
+          git clone --depth 1 https://github.com/scop/bash-completion \
+            "$(cygpath -u "$RUNNER_TEMP")/bash-completion"
+          mkdir "$(cygpath -u "$RUNNER_TEMP")/argv"
+          g++ -std=c++20 -municode -O2 -s \
+            -o "$(cygpath -u "$RUNNER_TEMP")/argv/argv.exe" tools/argv.cpp
           mkdir results
           {
             echo "commit:   $(git rev-parse --short HEAD)"
@@ -134,6 +140,9 @@ jobs:
           fi
           export PATH="$(cygpath -u "$W64"):$PATH"
           root=$(cygpath -m "$GITHUB_WORKSPACE")
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          export BASH_COMPLETION="$(cygpath -m "$temp/bash-completion")/bash_completion"
+          export BENCH_ARGV="$temp/argv"
           # bench/run makes one pass per call, so loop over rounds here and
           # alternate the order, as perf.yml does.
           : > results/bench-run.txt
