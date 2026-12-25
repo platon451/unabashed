@@ -4629,7 +4629,8 @@ static i32 b_exec(Shell *sh, Str *args, iz nargs, Arena scratch)
             if (lowered.len) {
                 i64 lvl = 0;
                 parsei64(cuthead(lowered[0], 6), &lvl);
-                setvar(sh, scratch, "SHLVL", fmti64(&scratch, lvl+1));
+                Str next = fmti64(&scratch, lvl+1);  // before the copy
+                setvar(sh, scratch, "SHLVL", next);
                 setattrs(sh, "SHLVL", V_EXPORT, 0);
             }
         }
