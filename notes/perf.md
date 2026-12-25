@@ -292,10 +292,11 @@ of b9, p1, p3, p5 and b13; `memcpy` and `memset` take 84% of b2 (line 2);
 `revstr` takes 63% of p2; b11 is about half kernel directory listing;
 `bash -c` runs are almost all loader, child and teardown time.
 
-Items 1-5 below are implemented (`fixedspan`, `selfappend`, image-only
-slack clearing in `sclone`, `AO_ELEM`, `nullsink`). Element reads that
-keep declining, or name a variable that is no indexed array when
-compiled, stop using the bytecode, which kept b4 from paying twice.
+Items 1-5 and 7 below are implemented (`fixedspan`, `selfappend`,
+image-only slack clearing in `sclone`, `AO_ELEM`, `nullsink`, and the
+plain `local` fast path). Element reads that keep declining, or name a
+variable that is no indexed array when compiled, stop using the bytecode,
+which kept b4 from paying twice.
 `bash-before.exe` (HEAD) vs `bash.exe`, both README `-O2`, `bench/run`,
 medians of three alternating rounds, all checksums equal:
 
@@ -405,7 +406,8 @@ Candidates, best first (1-5 done):
    (src/builtins.cpp:983, `makelocal` at src/vars.cpp:1725): +0.30 us per
    `local a` and +0.37 us per `local a=1`, against +0.03 us for a global
    assignment. A single-name fast path that falls back for options,
-   readonly, nameref, arrays and temporary bindings.
+   readonly, nameref, arrays and temporary bindings. Implemented for any
+   number of plain names (`localfast`, 2026-12-25).
 8. Native-mode `cd` (sh, ash, lash) runs `diskcase` (src/builtins.cpp:
    2601, called at 2830), which enumerates every parent directory to
    recover on-disk case: 530-635 us per `cd C:/Windows/System32` against
@@ -586,7 +588,25 @@ b9 takes 20% less time, b13 20%, p5 about 40%, p6 12%, b1 7-10%.
   traps, jobs, `set -x`/`-v`, POSIX mode, `xpg_echo`, aliases or an
   `echo` function it takes the old path. 400,000 of them in a loop:
   0.66 to 0.38 s. Checked with 600 `tools/shgen` scripts: no
-  differences. `printf`, unquoted variables and `$1` are still open.
+  differences. `printf` is still open.
+
+## Plain echo parameters and local (2026-12-25)
+
+- `plainecho` now also expands plain unquoted `$name` and `${name}` with
+  default IFS splitting (declining custom IFS, glob metacharacters and
+  nounset errors), positional `$1`/`${N}`, and lazy numeric scalars.
+  With literals, quoted and unquoted variables and `$1`, 200,000
+  `$(echo ...)` iterations on macOS (O2) took 0.57 → 0.37 s. Checked
+  with t/exec/1216; Windows numbers are still needed.
+- `b_local` takes option-free plain scalar `local NAME[=value]`
+  directly, validating all names before binding any, and falls back for
+  options, inherited locals, temporary bindings and attributes other
+  than `V_LOCAL`. A 100,000-iteration function with three locals took
+  0.13 → 0.12 s on macOS (O2). Checked with t/exec/1217.
+- `main_win32.cpp` disables Windows background execution throttling
+  (EcoQoS) at startup with `SetProcessInformation(ProcessPowerThrottling)`,
+  resolved dynamically so XP still starts. Child programs do not inherit
+  it. Unmeasured on Windows; the busybox-w32 approach.
 
 ## Where the time goes
 

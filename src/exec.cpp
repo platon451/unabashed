@@ -1841,9 +1841,73 @@ static void endcapture(Shell *sh, Capture *c, Arena scratch)
     }
 }
 
-// $(echo ...) that needs no subshell: literal and quoted words, and
-// "$name" of a set scalar, so that expanding them has no side effect
-// and cannot fail. Anything that could tell the difference declines.
+// A plain $name, ${name}, $1 or ${1} for plainecho. Advances *ip past
+// it and returns its value; false for anything else, or a nounset error.
+static b32 plainparam(Shell *sh, Arena *a, Str src, iz *ip, Str *v)
+{
+    iz i = *ip;
+    if (i==src.len || src[i]!='$') return 0;
+    i++;
+    if (i == src.len) return 0;
+    b32 brace = src[i]=='{';
+    if (brace) i++;
+    if (i == src.len) return 0;
+    if (digit(src[i])) {
+        iz beg = i;
+        if (brace) {
+            while (i<src.len && digit(src[i])) i++;
+        } else {
+            i++;
+        }
+        i64 n = 0;
+        for (iz k = beg; k < i; k++) {
+            if (n < (1<<20)) n = n*10 + (src[k] - '0');
+        }
+        if (brace) {
+            if (i==src.len || src[i++]!='}') return 0;
+        }
+        if (!n) return 0;
+        if (n <= sh->args.n) {
+            *v  = sh->args.v[n-1];
+            *ip = i;
+            return 1;
+        }
+        if (sh->opt[O_NOUNSET]) return 0;
+        *v  = {};
+        *ip = i;
+        return 1;
+    }
+    if (!(src[i]=='_' || (u8)((src[i]|32)-'a')<26)) return 0;
+    iz beg = i;
+    while (i<src.len && (src[i]=='_' || digit(src[i]) ||
+                         (u8)((src[i]|32)-'a')<26)) {
+        i++;
+    }
+    Str name = span(src.data+beg, src.data+i);
+    if (brace) {
+        if (i==src.len || src[i++]!='}') return 0;
+    }
+    Var   *var = findvar(sh, name);
+    Value *val = var ? var->top : 0;
+    if (val && (val->arr || val->dyn || (val->attrs & (V_NAMEREF|V_ARRAY|V_ASSOC)))) {
+        return 0;
+    }
+    if (!val || (!val->str.data && !val->hasnum)) {
+        if (sh->opt[O_NOUNSET]) return 0;
+        if (val && (val->attrs & ~(u32)(V_LOCAL|V_TEMP))) return 0;
+        *v  = {};
+        *ip = i;
+        return 1;
+    }
+    *v  = valstr(a, val);
+    *ip = i;
+    return 1;
+}
+
+// $(echo ...) that needs no subshell: literal words, quotes, unquoted
+// words without globbing, and plain variables of scalars, so that
+// expanding them has no side effect and cannot fail. Anything that could
+// tell the difference declines.
 static b32 plainecho(Shell *sh, Arena *a, Str src, Str *out)
 {
     iz i = 0;
@@ -1859,72 +1923,87 @@ static b32 plainecho(Shell *sh, Arena *a, Str src, Str *out)
         return 0;
     }
     Arena tmp = *a;
-    Buf b(&tmp, 64);
-    b32 newline = 1, options = 1, first = 1;
+    Slice<Str> args = {};
+    b32 ifschecked = 0, ifsok = 0;
     for (;;) {
         while (i<src.len && src[i]==' ') i++;
         if (i == src.len) break;
-        if (options && src[i]=='-') {
-            if (src.len-i<2 || src[i+1]!='n' || (src.len-i>2 && src[i+2]!=' ')) {
-                return 0;
-            }
-            newline = 0;
-            i += 2;
-            continue;
-        }
-        // Only a literal first word tells that options have ended
-        if (options && (src[i]=='"' || src[i]=='\'')) {
-            if (src.len-i<2 || src[i+1]=='-' || src[i+1]=='$' || src[i+1]==src[i]) {
-                return 0;
-            }
-        }
-        options = 0;
-        if (!first) putbyte(&b, ' ');
-        first = 0;
+        Buf cur(&tmp, 32);
+        b32 have = 0;
         while (i<src.len && src[i]!=' ') {
             u8 c = src[i++];
             if (c == '\'') {
+                have = 1;
                 for (;; i++) {
                     if (i==src.len || src[i]=='\r' || src[i]=='\n') return 0;
                     if (src[i] == '\'') break;
-                    putbyte(&b, src[i]);
+                    putbyte(&cur, src[i]);
                 }
                 i++;
             } else if (c == '"') {
+                have = 1;
                 for (;;) {
                     if (i == src.len) return 0;
                     u8 d = src[i++];
                     if (d == '"') break;
                     if (d=='\\' || d=='`' || d=='\r' || d=='\n') return 0;
-                    if (d != '$') {
-                        putbyte(&b, d);
-                        continue;
+                    if (d == '$') {
+                        i--;
+                        Str v;
+                        if (!plainparam(sh, &tmp, src, &i, &v)) return 0;
+                        print(&cur, v);
+                    } else {
+                        putbyte(&cur, d);
                     }
-                    b32 brace = i<src.len && src[i]=='{';
-                    i += brace;
-                    iz beg = i;
-                    while (i<src.len && (src[i]=='_' || digit(src[i]) ||
-                                         (u8)((src[i]|32)-'a')<26)) {
-                        i++;
+                }
+            } else if (c == '$') {
+                i--;
+                Str v;
+                if (!plainparam(sh, &tmp, src, &i, &v)) return 0;
+                if (!ifschecked) {
+                    b32 set;
+                    ifsok = ifsvalue(sh, &tmp, &set) == " \t\n";
+                    ifschecked = 1;
+                }
+                if (!ifsok) return 0;
+                for (iz k = 0; k < v.len; k++) {
+                    u8 d = v[k];
+                    if (d==' ' || d=='\t' || d=='\n') {
+                        if (have) {
+                            args = push(&tmp, args, finish(&cur));
+                            cur  = Buf(&tmp, 32);
+                            have = 0;
+                        }
+                    } else {
+                        if (d=='*' || d=='?' || d=='[' || d=='\\' || d=='(') {
+                            return 0;
+                        }
+                        putbyte(&cur, d);
+                        have = 1;
                     }
-                    if (i==beg || digit(src[beg])) return 0;
-                    Var *v = findvar(sh, Str{src.data+beg, i-beg});
-                    Value *val = v ? v->top : 0;
-                    if (!val || !val->str.data || val->arr || val->dyn ||
-                            val->hasnum || (val->attrs & V_NAMEREF)) {
-                        return 0;
-                    }
-                    if (brace && (i==src.len || src[i++]!='}')) return 0;
-                    print(&b, val->str);
                 }
             } else if (digit(c) || (u8)((c|32)-'a')<26 || c=='_' || c=='.' ||
                        c=='/' || c==':' || c==',' || c=='+' || c=='@' ||
                        c=='%' || c=='=' || c=='-') {
-                putbyte(&b, c);
+                putbyte(&cur, c);
+                have = 1;
             } else {
                 return 0;
             }
         }
+        if (have) args = push(&tmp, args, finish(&cur));
+    }
+    b32 newline = 1;
+    iz  first = 0;
+    while (first<args.len && args[first]=="-n") {
+        newline = 0;
+        first++;
+    }
+    if (first<args.len && args[first].len && args[first][0]=='-') return 0;
+    Buf b(&tmp, 64);
+    for (iz k = first; k < args.len; k++) {
+        if (k > first) putbyte(&b, ' ');
+        print(&b, args[k]);
     }
     if (newline) putbyte(&b, '\n');
     *out = finish(&b);

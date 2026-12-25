@@ -1581,8 +1581,40 @@ static i32 b_declare(Shell *sh, Str *args, iz nargs, Arena scratch)
     return declarelike(sh, args, nargs, scratch, args[0], 0, 0);
 }
 
+// The common local NAME[=VALUE] with no options, on names that are
+// plain scalars already (or new). Anything else takes declarelike.
+static b32 localfast(Shell *sh, Str *args, iz nargs, Arena scratch)
+{
+    if (nargs<2 || !sh->funcdepth || sh->shopt[S_LOCALVAR_INHERIT]) return 0;
+    for (iz i = 1; i < nargs; i++) {
+        Str a = args[i];
+        iz  eq = 0;
+        for (; eq<a.len && a[eq]!='='; eq++) {}
+        Str name = takehead(a, eq);
+        if (!name.len || name[0]=='-' || name[0]=='+') return 0;
+        if (eq<a.len && name[name.len-1]=='+') return 0;
+        if (!validvarname(name)) return 0;
+        Value *v = rawlookup(sh, name);
+        if (v && (v->dyn || (v->attrs & ~(u32)V_LOCAL))) return 0;
+    }
+    for (iz i = 1; i < nargs; i++) {
+        Str a = args[i];
+        iz  eq = 0;
+        for (; eq<a.len && a[eq]!='='; eq++) {}
+        Str name = takehead(a, eq);
+        makelocal(sh, &scratch, name);
+        if (eq < a.len) {
+            setvar(sh, scratch, name, cuthead(a, eq+1), 0);
+        } else {
+            varchanged(sh, name);
+        }
+    }
+    return 1;
+}
+
 static i32 b_local(Shell *sh, Str *args, iz nargs, Arena scratch)
 {
+    if (localfast(sh, args, nargs, scratch)) return 0;
     return declarelike(sh, args, nargs, scratch, "local", 0, 1);
 }
 

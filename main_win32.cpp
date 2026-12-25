@@ -127,6 +127,23 @@ static Os *ctrlos;  // the one Os, for the console handler and os_oom
     ExitProcess(2);
 }
 
+// Windows can throttle processes started from the background (EcoQoS),
+// making long runs several times slower. Disable it for the shell. The
+// setting is not inherited by children. Windows 8 or later.
+static void unthrottle()
+{
+    using SetProcessInformationFn = b32 (__stdcall *)(uz, i32, void *, i32);
+    SetProcessInformationFn set = (SetProcessInformationFn)
+        dynamic(u"kernel32.dll", "SetProcessInformation");
+    // PROCESS_POWER_THROTTLING_STATE: version 1, disable execution speed
+    // throttling (PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
+    if (set) {
+        u32 state[3] = {1, 1, 0};
+        set(GetCurrentProcess(), 4 /* ProcessPowerThrottling */,
+            state, sizeof(state));
+    }
+}
+
 static b32 __stdcall onctrl(u32 type)
 {
     return ctrlevent(ctrlos, type);
@@ -175,6 +192,7 @@ extern "C" void mainCRTStartup()
     info.reserve = (iz)1 << 34;
 
     dynamics(&os);
+    unthrottle();
     os.perm     = newarena(&os, (iz)1<<24);
     os.wake     = CreateEventW(0, 0, 0, 0);
     os.donetail = &os.done;
