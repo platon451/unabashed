@@ -194,3 +194,53 @@ jobs:
         with:
           name: win32-${{ matrix.side }}
           path: win32.txt
+
+  # Both on one runner, alternating; compare medians within a run only
+  bench:
+    needs: [msvc, gcc]
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          path: bin
+      - name: bench/run
+        shell: bash
+        env:
+          BENCH: b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b13 p1 p2 p3 p4 p5 p6
+        run: |
+          gcc=$(cygpath -m "$PWD/bin/gcc/unabashed.exe")
+          cl=$(cygpath -m "$PWD/bin/msvc/build-msvc/unabashed.exe")
+          ls -l "$gcc" "$cl"
+          for r in 1 2 3; do
+              sh bench/run "$gcc" "$cl"
+              sh bench/run "$cl" "$gcc"
+          done >bench.txt 2>&1
+          for r in 1 2 3 4 5; do for s in "$gcc" "$cl"; do
+              start=$(date +%s.%N)
+              for i in $(seq 100); do "$s" -c exit; done
+              end=$(date +%s.%N)
+              awk -v s="$s" -v a=$start -v b=$end 'BEGIN { printf "start %s %.2fs\n", s, (b-a) }'
+          done; done >>bench.txt
+          python - <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import re, statistics
+          t = {}
+          for line in open('bench.txt'):
+              if 'differs' in line: print(line.strip())
+              m = re.match(r'(\w+)\s+(.*?)\s+([\d.]+)s$', line)
+              if m:
+                  side = 'gcc' if '/bin/gcc/' in m[2] else 'cl'
+                  t.setdefault(m[1], {}).setdefault(side, []).append(float(m[3]))
+          print('| benchmark | gcc s | cl s | change |\n|---|---:|---:|---:|')
+          for name, v in t.items():
+              g, c = statistics.median(v['gcc']), statistics.median(v['cl'])
+              print('| %s | %.2f | %.2f | %+.0f%% |' % (name, g, c, (c-g)/g*100 if g else 0))
+          EOF
+          ! grep -q 'output differs' bench.txt
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: bench
+          path: bench.txt

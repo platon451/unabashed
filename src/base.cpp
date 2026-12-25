@@ -28,7 +28,13 @@ using byte = decltype('0');
 #include "msvc.cpp"
 #endif
 
-#define assert(c)   while (!(c)) __builtin_unreachable()
+#if UB_MSVC
+// Only a hint, and a dangerous one here: cl.exe 19.52 compiled the loop
+// around an inlined assert to an endless one (dropsplitcr).
+#  define assert(c)  ((void)0)
+#else
+#  define assert(c)  while (!(c)) __builtin_unreachable()
+#endif
 #define countof(a)  (iz)(sizeof(a) / sizeof(*(a)))
 
 // Only the library's root defines UB_LIBRARY as 1. Code for the library
