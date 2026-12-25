@@ -626,6 +626,16 @@ b9 takes 20% less time, b13 20%, p5 about 40%, p6 12%, b1 7-10%.
   `read` already tests `in->seek` first and takes a whole plain line.
   Items 8, 9 and U2 are Windows paths that need measuring there.
 
+## Plain printf and command words (2026-12-25)
+
+- `plainecho` also takes `$(printf ...)` with a quoted literal format of
+  text, `%s`, `%d`, `%%`, `\n`, `\t` and `\\`, and `%d` arguments that
+  are canonical integers. 100,000 on macOS (-O2): 51 to 21 ms. Checked
+  with t/exec/1219 and 1500 random cases.
+- Off the plain path, `simpleprep` expands the words after the first in
+  one call and reuses the builtin it looked up: 600,000 such commands,
+  122 to 107 ms.
+
 ## Where the time goes
 
 The targets are bash.exe on Windows x64: startup, `bash.exe -c` latency

@@ -2029,7 +2029,47 @@ static b32 plainparam(Shell *sh, Arena *a, Str src, iz *ip, Str *v)
     return 1;
 }
 
-// $(echo ...) that needs no subshell: literal words, quotes, unquoted
+// printf's output for plainecho: a format of literal text, %s, %d, %%
+// and the escapes \n, \t and \\, over arguments that %d takes as
+// written. False for anything else.
+static b32 plainformat(Buf *b, Str fmt, Slice<Str> args, iz next)
+{
+    for (;;) {
+        iz taken = next;
+        for (iz i = 0; i < fmt.len; i++) {
+            u8 c = fmt[i];
+            if (c!='%' && c!='\\') {
+                putbyte(b, c);
+                continue;
+            }
+            if (++i == fmt.len) return 0;
+            u8 d = fmt[i];
+            if (c == '\\') {
+                if (d!='n' && d!='t' && d!='\\') return 0;
+                putbyte(b, d=='n' ? '\n' : d=='t' ? '\t' : '\\');
+            } else if (d == '%') {
+                putbyte(b, '%');
+            } else if (d == 's') {
+                if (next < args.len) print(b, args[next++]);
+            } else if (d == 'd') {
+                i64 n;
+                if (next == args.len) {
+                    putbyte(b, '0');
+                } else if (parsecani64(args[next], &n)) {
+                    print(b, args[next++]);
+                } else {
+                    return 0;
+                }
+            } else {
+                return 0;
+            }
+        }
+        // The format again while arguments remain, if it takes any
+        if (next==args.len || next==taken) return 1;
+    }
+}
+
+// $(echo ...) or $(printf ...) that needs no subshell: literal words, quotes, unquoted
 // words without globbing, and plain variables of scalars, so that
 // expanding them has no side effect and cannot fail. Anything that could
 // tell the difference declines.
@@ -2037,14 +2077,29 @@ static b32 plainecho(Shell *sh, Arena *a, Str src, Str *out)
 {
     iz i = 0;
     while (i<src.len && src[i]==' ') i++;
-    if (src.len-i<4 || Str{src.data+i, 4}!="echo") return 0;
-    i += 4;
+    Str head   = cuthead(src, i);
+    b32 printf = startswith(head, "printf ");
+    Str name   = printf ? Str("printf") : Str("echo");
+    if (!startswith(head, name)) return 0;
+    i += name.len;
     if (i<src.len && src[i]!=' ') return 0;
+    if (printf) {
+        // Only a quoted literal for the format, so that its escapes are
+        // as written
+        while (i<src.len && src[i]==' ') i++;
+        if (i==src.len || (src[i]!='\'' && src[i]!='"')) return 0;
+        iz e = i + 1;
+        while (e<src.len && src[e]!=src[i] && src[e]!='$') e++;
+        if (e==src.len || src[e]!=src[i] || e==i+1 || src[i+1]=='-' ||
+                (e+1<src.len && src[e+1]!=' ')) {
+            return 0;
+        }
+    }
     if (sh->trapacts || sh->jobs || sh->prettyprint || sh->dumpstrings ||
             sh->opt[O_XTRACE] || sh->opt[O_VERBOSE] || sh->opt[O_NOEXEC] ||
             sh->opt[O_POSIX] || sh->shopt[S_XPG_ECHO] ||
             (sh->shopt[S_EXPAND_ALIASES] && sh->aliases) ||
-            !findbuiltin(sh, "echo") || (sh->funcs && findfunc(sh, "echo"))) {
+            !findbuiltin(sh, name) || (sh->funcs && findfunc(sh, name))) {
         return 0;
     }
     Arena tmp = *a;
@@ -2071,7 +2126,11 @@ static b32 plainecho(Shell *sh, Arena *a, Str src, Str *out)
                     if (i == src.len) return 0;
                     u8 d = src[i++];
                     if (d == '"') break;
-                    if (d=='\\' || d=='`' || d=='\r' || d=='\n') return 0;
+                    if (d=='\\' && printf && i<src.len && (src[i]=='n' || src[i]=='t')) {
+                        // kept inside double quotes, for the format
+                    } else if (d=='\\' || d=='`' || d=='\r' || d=='\n') {
+                        return 0;
+                    }
                     if (d == '$') {
                         i--;
                         Str v;
@@ -2117,6 +2176,13 @@ static b32 plainecho(Shell *sh, Arena *a, Str src, Str *out)
             }
         }
         if (have) args = push(&tmp, args, finish(&cur));
+    }
+    if (printf) {
+        Buf b(&tmp, 64);
+        if (!plainformat(&b, args[0], args, 1)) return 0;
+        *out = finish(&b);
+        *a = tmp;
+        return 1;
     }
     b32 newline = 1;
     iz  first = 0;
