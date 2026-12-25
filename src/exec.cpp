@@ -6054,8 +6054,13 @@ static b32 condmatch(Shell *sh, Str pat, Str word, i32 flags, Arena a)
     if (!(flags & PM_NOCASE)) {
         if (literalpat(pat, flags)) return pat==word;
         if (pat.len && (!(flags & PM_UTF8) || allascii(pat))) {
-            if (pat[0]=='*' && literalpat(cuthead(pat, 1), flags)) return endswith(word, cuthead(pat, 1));
-            if (pat[pat.len-1]=='*' && literalpat(cuttail(pat, 1), flags)) return startswith(word, cuttail(pat, 1));
+            // An ASCII text is found in valid UTF-8 only at a character
+            Arena    t = a;
+            StarText p = startext(pat, flags, &t);
+            if (p.ok && p.lead && p.trail) return find(word, p.text) >= 0;
+            if (p.ok && p.lead)            return endswith(word, p.text);
+            if (p.ok && p.trail)           return startswith(word, p.text);
+            if (p.ok)                      return p.text == word;
         }
     }
     if (pat.len>256) return patmatch(pat, word, flags, a);

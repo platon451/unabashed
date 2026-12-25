@@ -1032,6 +1032,7 @@ static b32 twoptr(PatCtx *x, PatSeq q)
         if (px < q.len) {
             PatNode *nd = q.nodes + px;
             if (nd->kind == PN_STAR) {
+                if (px == q.len-1) return 1;  // a last star takes the rest
                 nextpx = px;
                 nextsx = sx<n ? sx+cunit(x, sx).len : n+1;
                 px++;
@@ -1739,6 +1740,46 @@ static b32 literalpat(Str pat, i32 flags)
         if (c=='(' && (flags & PM_EXTGLOB)) return 0;
     }
     return 1;
+}
+
+// Literal text, some of it perhaps quoted by backslashes, with a star
+// or none at each end.
+struct StarText {
+    Str text;
+    b32 lead, trail;
+    b32 ok;
+};
+
+static StarText startext(Str pat, i32 flags, Arena *a)
+{
+    StarText r = {};
+    if (!pat.len || (flags & PM_NOCASE)) return r;
+    r.lead = pat[0] == '*';
+    Str t = cuthead(pat, r.lead);
+    iz  n = 0;  // bytes of text
+    b32 quoted = 0;
+    for (iz i = 0; i < t.len; i++, n++) {
+        u8 c = t[i];
+        if (c == '\\') {
+            if (++i == t.len) return r;  // a trailing one has its own rules
+            quoted = 1;
+        } else if (c=='*' && i==t.len-1) {
+            r.trail = 1;
+            break;
+        } else if (c=='*' || c=='?' || c=='[' || (c=='(' && (flags & PM_EXTGLOB))) {
+            return r;
+        }
+    }
+    r.text = takehead(t, n);
+    if (quoted) {
+        r.text.data = alloc<u8>(a, n);
+        for (iz i = 0, k = 0; k < n; i++, k++) {
+            i += t[i] == '\\';
+            r.text.data[k] = t[i];
+        }
+    }
+    r.ok = 1;
+    return r;
 }
 
 static b32 patmatch(Str pat, Str s, i32 flags, Arena scratch)

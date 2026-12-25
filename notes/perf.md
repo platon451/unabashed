@@ -656,6 +656,11 @@ profiles miss. All on macOS arm64 (clang -O2), not yet on Windows.
 - `${#a[@]}` built a list of every element to count them, so
   `for ((i=0;i<${#a[@]};i++))` was quadratic: 20,000 elements 0.76 ->
   0.008 s.
+- `[[ $s == *text* ]]` and such `case` words ran the general matcher,
+  which also walked to the end of the string for the last star, and
+  quoted text (`*" "*`) missed the prefix and suffix shortcuts.
+  `startext` searches for the text instead: 338 -> 98 ns on a 75-byte
+  line (an empty loop is 80), 228 -> 4 us on 120 KB.
 - Open: `${a[@]:i:n}` and `${@:i:n}` list everything before slicing
   (250 us at 40,000 elements); `a=("${a[@]}" x)` copies the array where
   `a+=(x)` would do; `${#s}` in UTF-8 decodes each character (62 us for
