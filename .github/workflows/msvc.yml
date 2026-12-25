@@ -124,13 +124,15 @@ jobs:
               echo cl $s; echo gcc $s
           done | xargs -P 3 -L 1 bash results/one.sh
           for c in cl gcc; do
-              cat results/$c-*.log | tr -d '\r' | grep -a '^FAIL' | sort >results/fail-$c.txt
+              cat results/$c-*.log | tr -d '\r' | { grep -a '^FAIL' || true; } | sort >results/fail-$c.txt
               echo "== $c: $(wc -l <results/fail-$c.txt) FAIL lines"
           done
+          ran=$(cat results/cl-*.log | tr -d '\r' | awk '/^[0-9]+ specs,/ { n += $1 } END { print n+0 }')
+          echo "== cl.exe ran $ran of $(wc -l <results/all.txt) fixtures"
           echo "== builtin, cl.exe"; tail -n 15 results/cl-builtin.log
           echo "== only with cl.exe"
           comm -23 results/fail-cl.txt results/fail-gcc.txt | tee results/only-cl.txt | head -80
-          [ ! -s results/only-cl.txt ]
+          [ ! -s results/only-cl.txt ] && [ $ran = $(wc -l <results/all.txt) ]
       - uses: actions/upload-artifact@v5
         if: ${{ always() }}
         with:
