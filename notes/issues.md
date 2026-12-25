@@ -179,9 +179,10 @@ Left from the trap findings (Q56), each checked against bash 5.3:
   process N", N that pipeline's long-reaped process
   (`trap 'echo x' EXIT; : | :; echo $((1.5)) & wait`).
 
-- Arithmetic (found 2026-12-25): `(( ~a[a[0]] ))` is a syntax error in
-  bash 5.3 ("invalid arithmetic operator"), though `!` and `-` there are
-  not; we evaluate it.
+- Arithmetic (found 2026-12-25, accepted): in bash 5.3 a nested subscript
+  is a syntax error when the expression also holds `~`, `$` or a backquote,
+  as in `$(( a[a[0]] + $x ))`: expanding the expression backslashes the
+  inner brackets. `let` and `declare -i` are not affected. We evaluate it.
 
 ## The library
 
