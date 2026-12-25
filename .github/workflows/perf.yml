@@ -1,0 +1,222 @@
+# Performance comparison on a real Windows runner. Run manually from the
+# Actions tab or with `gh workflow run windows-perf --ref BRANCH`: builds
+# the baseline ref and the checked-out commit with the same pinned
+# w64devkit and README -O2 flags, then runs
+#   - bench/run (script throughput), binaries in alternating order, with
+#     output checksums that must match
+#   - bench/agent/run (startup and short commands), also with Git Bash
+#   - bench/bash_bench.py (agent invocation forms), also with Git Bash
+# and uploads the logs with a report.md as the windows-perf artifact.
+#
+# Hosted runners are shared VMs, so compare the two binaries within one
+# run and use the rounds' medians; do not compare absolute times between
+# separate workflow runs.
+
+name: windows-perf
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Git ref to build as the baseline
+        type: string
+        default: origin/master
+      bench:
+        description: BENCH entries for bench/run
+        type: string
+        default: b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16 b17 b18 p1 p2 p3 p4 p5 p6
+      rounds:
+        description: Rounds, alternating binary order
+        type: string
+        default: '3'
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      GITBASH: C:/Program Files/Git/usr/bin/bash.exe
+    steps:
+      # The benchmark scripts must keep their LF line endings.
+      - run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Install w64devkit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '2.12.1'
+          $archive = Join-Path $env:RUNNER_TEMP "w64devkit-$version.7z.exe"
+          $url = "https://github.com/skeeto/w64devkit/releases/download/v$version/w64devkit-x64-$version.7z.exe"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $dir = Join-Path $env:RUNNER_TEMP 'w64devkit'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $seven = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          if (-not (Test-Path $seven)) { $seven = '7z' }
+          & $seven x $archive "-o$dir" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw '7-Zip could not extract w64devkit' }
+          $gcc = Get-ChildItem -Path $dir -Filter gcc.exe -Recurse |
+            Select-Object -First 1
+          if (-not $gcc) { throw 'gcc.exe not found in w64devkit' }
+          "W64=$($gcc.DirectoryName)" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build baseline and current
+        shell: bash
+        env:
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$W64"):$PATH"
+          root=$(cygpath -m "$GITHUB_WORKSPACE")
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          git worktree add --detach "$temp/baseline" "$BASELINE"
+          (cd "$temp/baseline" &&
+            gcc -nostartfiles -fno-exceptions -O2 \
+              -o "$root/bash-before.exe" main_win32.cpp)
+          gcc -nostartfiles -fno-exceptions -O2 \
+            -o "$root/bash.exe" main_win32.cpp
+          ls -l "$root/bash-before.exe" "$root/bash.exe"
+          # what b14 and b15 need
+          git clone --depth 1 https://github.com/scop/bash-completion \
+            "$temp/bash-completion"
+          mkdir "$temp/argv"
+          g++ -std=c++20 -municode -O2 -s -o "$temp/argv/argv.exe" tools/argv.cpp
+          mkdir results
+          {
+            echo "baseline: $BASELINE ($(git -C "$temp/baseline" rev-parse --short HEAD))"
+            echo "current:  $(git rev-parse --short HEAD)"
+            echo "compiler: $(gcc --version | head -n1)"
+            echo "cpu:      ${PROCESSOR_IDENTIFIER-} x ${NUMBER_OF_PROCESSORS-}"
+          } >results/info.txt
+
+      - name: Run bench/run
+        id: throughput
+        shell: bash
+        env:
+          BENCH: ${{ inputs.bench }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$ROUNDS" =~ ^[0-9]+$ && "$ROUNDS" -gt 0 ]]; then
+            echo "rounds must be a positive integer" >&2
+            exit 2
+          fi
+          export PATH="$(cygpath -u "$W64"):$PATH"
+          root=$(cygpath -m "$GITHUB_WORKSPACE")
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          export BASH_COMPLETION="$(cygpath -m "$temp/bash-completion")/bash_completion"
+          export BENCH_ARGV="$temp/argv"
+          before="$root/bash-before.exe"
+          after="$root/bash.exe"
+          out=results/bench-run.txt
+          : >$out
+          for ((r=1; r<=ROUNDS; r++)); do
+            echo "== round $r ==" | tee -a $out
+            if ((r % 2)); then
+              sh bench/run "$before" "$after" | tee -a $out
+            else
+              sh bench/run "$after" "$before" | tee -a $out
+            fi
+          done
+          if grep -q 'output differs' $out; then
+            echo "benchmark outputs differ" >&2
+            exit 1
+          fi
+
+      - name: Run bench/agent
+        id: agent
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$W64"):$PATH"
+          root=$(cygpath -m "$GITHUB_WORKSPACE")
+          work="$(cygpath -m "$RUNNER_TEMP")/ub-bench"
+          for shell in "$root/bash-before.exe" "$root/bash.exe" "$GITBASH"; do
+            sh bench/agent/run -n 5 -d "$root/bash-before.exe" "$work" "$shell" \
+              2>&1 | tee -a results/bench-agent.txt
+          done
+
+      - name: Run bench/bash_bench.py
+        id: forms
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:GITHUB_WORKSPACE
+          python bench/bash_bench.py --repo $root --git $env:GITBASH `
+            --shell "before=$root\bash-before.exe" --shell "after=$root\bash.exe" `
+            --only git-lean,before,after --baseline before --runs 5 `
+            --out results/bash_bench 2>&1 | Tee-Object -FilePath results/bash-bench.txt
+          exit $LASTEXITCODE
+
+      - name: Write report
+        if: ${{ always() }}
+        shell: bash
+        env:
+          THROUGHPUT: ${{ steps.throughput.outcome }}
+          AGENT: ${{ steps.agent.outcome }}
+          FORMS: ${{ steps.forms.outcome }}
+        run: |
+          mkdir -p results
+          python - <<'EOF'
+          import os, re, statistics
+          def read(name):
+              try:
+                  with open('results/' + name, 'rb') as f:
+                      data = f.read()
+              except OSError:
+                  return ''
+              enc = 'utf-16' if data[:2] == b'\xff\xfe' else 'utf-8'
+              return data.decode(enc, 'replace')
+          times, order, differs = {}, [], []
+          for line in read('bench-run.txt').splitlines():
+              if 'output differs' in line:
+                  differs.append(line)
+              m = re.match(r'(\w+)\s+(.*?)\s+([\d.]+)s$', line)
+              if not m:
+                  continue
+              name, shell, t = m.groups()
+              side = 'before' if shell.endswith('bash-before.exe') else 'after'
+              if name not in times:
+                  order.append(name)
+                  times[name] = {'before': [], 'after': []}
+              times[name][side].append(float(t))
+          out = ['# Windows performance report', '', '```', read('info.txt').rstrip(), '```', '']
+          for var, title in (('THROUGHPUT', 'bench/run'), ('AGENT', 'bench/agent'),
+                             ('FORMS', 'bash_bench.py')):
+              out.append('- %s: %s' % (title, os.environ.get(var) or 'not run'))
+          out += ['', '## bench/run, median seconds', '',
+                  '| benchmark | before | after | change |', '|---|---:|---:|---:|']
+          for name in order:
+              b, a = times[name]['before'], times[name]['after']
+              if not b or not a:
+                  continue
+              b, a = statistics.median(b), statistics.median(a)
+              change = '%+.0f%%' % ((a - b) / b * 100) if b else '-'
+              out.append('| %s | %.2f | %.2f | %s |' % (name, b, a, change))
+          if differs:
+              out += ['', 'Output mismatches:', '', '```'] + differs + ['```']
+          for title, name in (('bench/agent, ms per command', 'bench-agent.txt'),
+                              ('bash_bench.py', 'bash-bench.txt')):
+              out += ['', '## ' + title, '', '```', read(name).rstrip(), '```']
+          with open('results/report.md', 'w', encoding='utf-8') as f:
+              f.write('\n'.join(out) + '\n')
+          EOF
+          cat results/report.md >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: windows-perf
+          path: results/
+          if-no-files-found: ignore
