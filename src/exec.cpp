@@ -594,6 +594,12 @@ enum : u8 {
     AO_JMP,
     AO_BOOL,
     AO_ELEM,
+    AO_ELEMSTORE,   // the element writes: target is AO_OPASSIGN's operator
+    AO_ELEMASSIGN,
+    AO_ELEMPREINC,
+    AO_ELEMPREDEC,
+    AO_ELEMPOSTINC,
+    AO_ELEMPOSTDEC,
 };
 
 struct ArithComp {
@@ -665,6 +671,39 @@ static b32 acwrites(u8 *p, u8 *end)
 static void accomp_comma(ArithComp *c);
 static void accomp_assign(ArithComp *c);
 
+// An element, name[sub], at p: emits the subscript, which must not
+// write, and moves past the ']'. Declines a name that is no indexed
+// array now, which would only decline as it runs.
+static b32 acelement(ArithComp *c, u8 *slot)
+{
+    u8 *ns = c->p;
+    u8 *ne = ns + 1;
+    while (ne < c->end && arithnumchar(*ne)) ne++;
+    Str    an  = span(ns, ne);
+    Var   *av  = findvarhash(c->sh, an, hash(an));
+    Value *val = av ? av->top : 0;
+    if (!val || val->dyn || !(val->attrs & V_ARRAY) || (val->attrs & (V_ASSOC|V_NAMEREF))) {
+        return 0;
+    }
+    i32 nw = c->nwrites;
+    c->p = ne + 1;
+    accomp_assign(c);
+    acskip(c);
+    if (!c->ok || c->p>=c->end || *c->p!=']' || c->nwrites!=nw) return 0;
+    c->p++;
+    *slot = acvar(c, an);
+    return 1;
+}
+
+// Is there a name[ at p?
+static b32 acsubscripted(ArithComp *c)
+{
+    u8 *e = c->p;
+    if (e >= c->end || !arithvarstart(*e)) return 0;
+    while (e < c->end && arithnumchar(*e)) e++;
+    return e < c->end && *e == '[';
+}
+
 static void accomp_primary(ArithComp *c)
 {
     if (!c->ok || ++c->depth > 32) { c->ok = 0; return; }
@@ -701,35 +740,21 @@ static void accomp_primary(ArithComp *c)
         acemit(c, AO_PUSH, 0, 0, v);
     } else if (arithvarstart(ch)) {
         Str name = {};
-        u8 *ns = c->p;
-        u8 *ne = ns + 1;
-        while (ne < c->end && arithnumchar(*ne)) ne++;
-        if (ne < c->end && *ne == '[') {
-            // An element read, name[sub]: the subscript first, without
-            // writes, then the element. Writes to an element decline,
-            // and so does a name that is no indexed array now, which
-            // would only decline as it runs.
-            Str     an  = span(ns, ne);
-            Var    *av  = findvarhash(c->sh, an, hash(an));
-            Value  *val = av ? av->top : 0;
-            if (!val || val->dyn || !(val->attrs & V_ARRAY) || (val->attrs & (V_ASSOC|V_NAMEREF))) {
-                c->ok = 0;
-                c->depth--;
-                return;
-            }
-            i32 nw = c->nwrites;
-            c->p = ne + 1;
-            accomp_assign(c);
+        if (acsubscripted(c)) {
+            u8 slot = 0;
+            if (!acelement(c, &slot)) { c->ok = 0; c->depth--; return; }
             acskip(c);
-            if (!c->ok || c->p>=c->end || *c->p!=']' || c->nwrites!=nw) {
+            u8 *q = c->p;
+            if (q+1<c->end && (q[0]=='+' || q[0]=='-') && q[1]==q[0]) {
+                if (hasvarhook(c->out->vars[slot].name)) c->ok = 0;
+                c->p += 2;
+                c->nwrites++;
+                acemit(c, q[0]=='+' ? AO_ELEMPOSTINC : AO_ELEMPOSTDEC, slot);
+            } else if (acwrites(q, c->end)) {
                 c->ok = 0;
-                c->depth--;
-                return;
+            } else {
+                acemit(c, AO_ELEM, slot);
             }
-            c->p++;
-            acskip(c);
-            if (acwrites(c->p, c->end)) { c->ok = 0; c->depth--; return; }
-            acemit(c, AO_ELEM, acvar(c, an));
             c->depth--;
             return;
         }
@@ -766,9 +791,20 @@ static void accomp_unary(ArithComp *c)
         c->p += 2;
         acskip(c);
         Str name = {};
-        if (!acident(c, &name) || hasvarhook(name)) { c->ok = 0; c->depth--; return; }
-        c->nwrites++;
-        acemit(c, op, acvar(c, name));
+        if (acsubscripted(c)) {
+            u8 slot = 0;
+            if (!acelement(c, &slot) || hasvarhook(c->out->vars[slot].name)) {
+                c->ok = 0;
+                c->depth--;
+                return;
+            }
+            c->nwrites++;
+            acemit(c, op==AO_PREINC ? AO_ELEMPREINC : AO_ELEMPREDEC, slot);
+        } else {
+            if (!acident(c, &name) || hasvarhook(name)) { c->ok = 0; c->depth--; return; }
+            c->nwrites++;
+            acemit(c, op, acvar(c, name));
+        }
     } else if (*c->p == '+') {
         c->p++;
         accomp_unary(c);
@@ -961,32 +997,61 @@ static void accomp_cond(ArithComp *c)
     }
 }
 
+// The assignment operator at p, past which it moves, or 0.
+static u8 acassignop(ArithComp *c)
+{
+    u8 *p = c->p;
+    if (p < c->end && p[0] == '=' && (p+1 >= c->end || p[1] != '=')) {
+        c->p += 1;
+        return AO_STORE;
+    } else if (p+1 < c->end && p[1] == '=' &&
+               (p[0]=='+' || p[0]=='-' || p[0]=='*' || p[0]=='/' ||
+                p[0]=='%' || p[0]=='&' || p[0]=='^' || p[0]=='|')) {
+        c->p += 2;
+        return p[0];
+    } else if (p+2 < c->end && p[2] == '=' &&
+               ((p[0]=='<' && p[1]=='<') || (p[0]=='>' && p[1]=='>'))) {
+        c->p += 3;
+        return p[0] == '<' ? AO_LSH : AO_RSH;
+    }
+    return 0;
+}
+
 static void accomp_assign(ArithComp *c)
 {
     acskip(c);
     u8 *save = c->p;
     if (save < c->end && arithvarstart(*save)) {
         Str name = {};
-        if (acident(c, &name)) {
-            acskip(c);
-            u8 op = 0;
-            u8 *after = c->p;
-            if (after < c->end && after[0] == '=' && (after + 1 >= c->end || after[1] != '=')) {
-                op = AO_STORE;
-                after += 1;
-            } else if (after + 1 < c->end && after[1] == '=' &&
-                       (after[0]=='+' || after[0]=='-' || after[0]=='*' || after[0]=='/' ||
-                        after[0]=='%' || after[0]=='&' || after[0]=='^' || after[0]=='|')) {
-                op = after[0];
-                after += 2;
-            } else if (after + 2 < c->end && after[2] == '=' &&
-                       ((after[0]=='<' && after[1]=='<') || (after[0]=='>' && after[1]=='>'))) {
-                op = after[0] == '<' ? AO_LSH : AO_RSH;
-                after += 3;
+        if (acsubscripted(c)) {
+            // name[sub] op= value, or else compile it again as a value
+            i32 ninst = c->out->ninst, nwrites = c->nwrites;
+            u8  nvars = c->out->nvars;
+            u8  slot  = 0;
+            if (acelement(c, &slot)) {
+                acskip(c);
+                u8 op = acassignop(c);
+                if (op) {
+                    if (hasvarhook(c->out->vars[slot].name)) { c->ok = 0; return; }
+                    accomp_assign(c);
+                    c->nwrites++;
+                    if (op == AO_STORE) {
+                        acemit(c, AO_ELEMSTORE, slot);
+                    } else {
+                        acemit(c, AO_ELEMASSIGN, slot, (i32)op);
+                    }
+                    return;
+                }
             }
+            if (!c->ok) return;
+            c->out->ninst = ninst;
+            c->out->nvars = nvars;
+            c->nwrites    = nwrites;
+        } else if (acident(c, &name)) {
+            acskip(c);
+            u8 op = acassignop(c);
             if (op) {
                 if (hasvarhook(name)) { c->ok = 0; return; }
-                c->p = after;
                 u8 slot = acvar(c, name);
                 accomp_assign(c);
                 c->nwrites++;
@@ -1068,7 +1133,63 @@ static b32 arithfaststore(Shell *sh, Str name, u64 h, i64 num)
     return 1;
 }
 
-static b32 arithfast(Shell *sh, Str expr, i64 *out)
+static b32 acapply(i32 op, i64 oldv, i64 rhs, i64 *out)
+{
+    switch (op) {
+    case '+': *out = (i64)((u64)oldv + (u64)rhs); break;
+    case '-': *out = (i64)((u64)oldv - (u64)rhs); break;
+    case '*': *out = (i64)((u64)oldv * (u64)rhs); break;
+    case '/': if (!rhs) return 0; *out = arithdiv('/', oldv, rhs); break;
+    case '%': if (!rhs) return 0; *out = arithdiv('%', oldv, rhs); break;
+    case '&': *out = oldv & rhs; break;
+    case '^': *out = oldv ^ rhs; break;
+    case '|': *out = oldv | rhs; break;
+    case AO_LSH: *out = arithshift(AR_LSH, oldv, rhs); break;
+    case AO_RSH: *out = arithshift(AR_RSH, oldv, rhs); break;
+    default: return 0;
+    }
+    return 1;
+}
+
+// The element writes. Only of an indexed array that setelem stores as
+// given, at an index from the start, and from a canonical integer.
+static b32 arithfastelem(Shell *sh, Arena scratch, ArithInst ins, Str name, u64 h,
+                         i64 idx, i64 rhs, i64 *out)
+{
+    Var   *v   = findvarhash(sh, name, h);
+    Value *val = v ? v->top : 0;
+    if (!val || val->dyn || idx<0 || !(val->attrs & V_ARRAY) || anyref(val) ||
+            (val->attrs & (V_ASSOC|V_READONLY|V_INTEGER|V_LOWER|V_UPPER|
+                           V_CAPITAL|V_NOASSIGN))) {
+        return 0;
+    }
+    i64 oldv = 0, newv = rhs;
+    if (ins.op != AO_ELEMSTORE) {
+        Str *el = val->arr ? aget(val->arr, idx) : 0;
+        if (!el) {
+            if (sh->opt[O_NOUNSET]) return 0;
+        } else if (!el->len || !parsecani64(*el, &oldv)) {
+            return 0;
+        }
+        switch (ins.op) {
+        case AO_ELEMASSIGN:
+            if (!acapply(ins.target, oldv, rhs, &newv)) return 0;
+            break;
+        case AO_ELEMPREINC:
+        case AO_ELEMPOSTINC:
+            newv = (i64)((u64)oldv + 1);
+            break;
+        default:
+            newv = (i64)((u64)oldv - 1);
+        }
+    }
+    Str text = fmti64(&scratch, newv);
+    if (!setelem(sh, scratch, name, idx, {}, text, SV_QUIET)) return 0;
+    *out = ins.op==AO_ELEMPOSTINC || ins.op==AO_ELEMPOSTDEC ? oldv : newv;
+    return 1;
+}
+
+static b32 arithfast(Shell *sh, Arena scratch, Str expr, i64 *out)
 {
     if (!expr.len || expr.len > ARITH_MAX_EXPR || sh->arith) return 0;
     Sched *s = sh->sched;
@@ -1110,7 +1231,8 @@ static b32 arithfast(Shell *sh, Str expr, i64 *out)
                     (comp.nwrites == 1 &&
                      (e->ninst == 1 ||
                       e->inst[e->ninst-1].op == AO_STORE ||
-                      e->inst[e->ninst-1].op == AO_OPASSIGN)));
+                      e->inst[e->ninst-1].op == AO_OPASSIGN ||
+                      e->inst[e->ninst-1].op >= AO_ELEMSTORE)));
         e->valid  = safe ? 1 : 2;
         e->misses = 0;
     }
@@ -1154,19 +1276,7 @@ static b32 arithfast(Shell *sh, Str expr, i64 *out)
             i64 oldv = 0;
             if (!arithfastload(sh, vr.name, vr.hash, &oldv)) return 0;
             i64 newv = 0;
-            switch (ins.target) {
-            case '+': newv = (i64)((u64)oldv + (u64)rhs); break;
-            case '-': newv = (i64)((u64)oldv - (u64)rhs); break;
-            case '*': newv = (i64)((u64)oldv * (u64)rhs); break;
-            case '/': if (!rhs) return 0; newv = arithdiv('/', oldv, rhs); break;
-            case '%': if (!rhs) return 0; newv = arithdiv('%', oldv, rhs); break;
-            case '&': newv = oldv & rhs; break;
-            case '^': newv = oldv ^ rhs; break;
-            case '|': newv = oldv | rhs; break;
-            case AO_LSH: newv = arithshift(AR_LSH, oldv, rhs); break;
-            case AO_RSH: newv = arithshift(AR_RSH, oldv, rhs); break;
-            default: return 0;
-            }
+            if (!acapply(ins.target, oldv, rhs, &newv)) return 0;
             if (!arithfaststore(sh, vr.name, vr.hash, newv)) return 0;
             stk[sp - 1] = newv;
         } break;
@@ -1230,6 +1340,21 @@ static b32 arithfast(Shell *sh, Str expr, i64 *out)
             }
             stk[sp-1] = num;
         } break;
+        case AO_ELEMSTORE:
+        case AO_ELEMASSIGN:
+        case AO_ELEMPREINC:
+        case AO_ELEMPREDEC:
+        case AO_ELEMPOSTINC:
+        case AO_ELEMPOSTDEC: {
+            ArithVar vr  = e->vars[ins.slot];
+            i64      rhs = 0;
+            if (ins.op==AO_ELEMSTORE || ins.op==AO_ELEMASSIGN) rhs = stk[--sp];
+            if (!arithfastelem(sh, scratch, ins, vr.name, vr.hash, stk[sp-1],
+                               rhs, &stk[sp-1])) {
+                if (++e->misses >= 4) e->valid = 2;
+                return 0;
+            }
+        } break;
         default:
             return 0;
         }
@@ -1241,7 +1366,7 @@ static b32 arithfast(Shell *sh, Str expr, i64 *out)
 static Arith arithrun(Shell *sh, Arena *a, Str expr, b32 *readonly, Str who = {})
 {
     i64 fastval = 0;
-    if (arithfast(sh, expr, &fastval)) {
+    if (arithfast(sh, *a, expr, &fastval)) {
         Arith r = {};
         r.value = fastval;
         r.ok    = 1;

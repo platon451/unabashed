@@ -608,6 +608,23 @@ b9 takes 20% less time, b13 20%, p5 about 40%, p6 12%, b1 7-10%.
   resolved dynamically so XP still starts. Child programs do not inherit
   it. Unmeasured on Windows; the busybox-w32 approach.
 
+## Arithmetic element writes (2026-12-25)
+
+- The bytecode now compiles `a[i]=`, `a[i] op=`, `a[i]++`, `--a[i]` and
+  the like (`AO_ELEMSTORE` and after), storing through `setelem`. As for
+  scalars, the write must be the last instruction. It declines on
+  integer, readonly, case-converting, associative and nameref arrays,
+  negative indices and non-canonical old values.
+- macOS native build (`main_darwin.cpp`, -O2, min of seven): 300,000
+  `((a[i%6]+=i))` 101 to 40 ms; element reads and scalars unchanged.
+  Not measured on Windows.
+- t/exec/1218 (spec from bash 5.3 built on macOS). 700 random scripts
+  behaved as before the change, stderr included.
+- Looked at and left: fixed-width `PF_FIRST` already tries each start
+  directly (what remains is compiling the `*` pattern, about 100 ns);
+  `read` already tests `in->seek` first and takes a whole plain line.
+  Items 8, 9 and U2 are Windows paths that need measuring there.
+
 ## Where the time goes
 
 The targets are bash.exe on Windows x64: startup, `bash.exe -c` latency
