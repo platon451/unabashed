@@ -203,13 +203,30 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          export PATH="$(cygpath -u "$W64"):$PATH"
-          g++ -std=c++20 -g0 -Og -Wl,--stack,0x2000000 -o tests.exe main_test.cpp
-          { sh -c './tests.exe' && sh -c './tests.exe t/exec/*.sh'; } \
-            >results/vos-full.txt 2>&1
-          status=$?
-          grep '^FAIL\|tests,\|specs,' results/vos-full.txt | tee results/vos.txt
-          exit $status
+          (export PATH="$(cygpath -u "$W64"):$PATH"
+           g++ -std=c++20 -g0 -Og -Wl,--stack,0x2000000 -o tests.exe main_test.cpp) || exit 1
+          # In batches: t/exec alone nearly fills a Windows command line
+          ls t/exec/*.sh t/parse/*.sh t/winvos/*.sh t/edit/*.ed >results/vos-all.txt
+          mkdir -p results/vos
+          split -n r/12 results/vos-all.txt results/vos/batch.
+          : >results/vos/batch.builtin  # no fixtures: the built-in tests
+          cat >results/vos/one.sh <<'EOF'
+          timeout -k 5 120 ./tests.exe $(cat "$1") >"$1.log" 2>&1 </dev/null
+          st=$?
+          [ $st = 0 ] || echo "FAIL ${1##*/}: status $st" >>"$1.log"
+          exit 0
+          EOF
+          ls results/vos/batch.* | xargs -P 3 -n 1 bash results/vos/one.sh
+          cat results/vos/batch.*.log | tr -d '\r' >results/vos-full.txt
+          awk -v all="$(wc -l <results/vos-all.txt)" '
+              /^FAIL/ { print; bad = 1 }
+              /^[0-9]+ specs,/ { specs += $1; sfail += $3 }
+              /^[0-9]+ tests,/ { sum += $1; tfail += $3 }
+              END {
+                  printf "%d tests, %d failed (built-ins once per batch)\n", sum, tfail
+                  printf "%d of %d specs, %d failed\n", specs, all, sfail
+                  exit bad || sfail || tfail || specs != all
+              }' results/vos-full.txt | tee results/vos.txt
 
       # t/win32 cases 014, 015 and 022 run busybox sh, which w64devkit's
       # BusyBox lacks
