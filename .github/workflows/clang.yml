@@ -1,0 +1,174 @@
+# The shell and its VOS tests built by clang for MinGW: clang compiles
+# (Visual Studio's, the newest on the image), w64devkit's GCC links.
+name: clang
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [clang, perf]
+    paths:
+      - '**.cpp'
+      - '**.h'
+      - 't/**'
+      - CMakeLists.txt
+      - .github/workflows/clang.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clang-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  W64VERSION: 2.12.1
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - name: Install w64devkit
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kit.7z.exe" "https://github.com/skeeto/w64devkit/releases/download/v$W64VERSION/w64devkit-x64-$W64VERSION.7z.exe"
+          7z x "$RUNNER_TEMP/kit.7z.exe" "-o$RUNNER_TEMP" -y >/dev/null
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          kit=$(cygpath -u "$RUNNER_TEMP")/w64devkit
+          export PATH="$kit/bin:$PATH"
+          vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -prerelease -products '*' -property installationPath)
+          clang="$(cygpath -u "$vs")/VC/Tools/Llvm/x64/bin/clang.exe"
+          "$clang" --version | head -n 1
+          include=$(dirname "$(find "$kit" -name dirent.h | head -n 1)")
+          cc() { "$clang" --driver-mode=g++ --target=x86_64-w64-windows-gnu -std=c++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-builtin-wcslen -c "$@"; }
+          mkdir out
+          cc -O2 -o shell.o main_win32.cpp & a=$!
+          cc -Og -isystem "$(cygpath -m "$include")" -o tests.o main_test.cpp & b=$!
+          wait $a; wait $b
+          gcc -nostartfiles -s -o out/unabashed.exe shell.o
+          g++ -Wl,--stack,0x2000000 -o out/tests.exe tests.o
+          # Without a CRT nothing runs dynamic initializers: there must be none
+          objdump -h shell.o >headers.txt
+          ! grep -E '\.(ctors|init_array|CRT)' headers.txt
+          objdump -p out/unabashed.exe | grep 'DLL Name' | tee dlls.txt
+          ! grep -viE 'kernel32' dlls.txt
+          out/unabashed.exe -c 'echo $BASH_VERSION; x=$(echo sub); echo ${x^^}; (exit 3); [ $? = 3 ]'
+          # Arithmetic at its recursion limit fits the real shell's stack
+          out/unabashed.exe t/exec/1059-arith-stack.sh 2>/dev/null | grep -x 'nested 1'
+      - uses: actions/upload-artifact@v5
+        with:
+          name: shell
+          path: out/
+
+  vos:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: shell
+          path: bin
+      - name: VOS tests
+        shell: bash
+        run: |
+          mkdir -p results/shards
+          ls t/exec/*.sh t/parse/*.sh t/winvos/*.sh t/edit/*.ed >results/all.txt
+          split -n r/12 results/all.txt results/shards/s.
+          # A batch, and if it hangs or dies its fixtures singly
+          cat >results/one.sh <<'EOF'
+          log=results/$1
+          files=
+          [ $1 = builtin ] || files=$(cat results/shards/s.$1)
+          timeout -k 5 60 bin/tests.exe $files >$log.log 2>&1 </dev/null
+          st=$?
+          echo "$1: status $st, ${SECONDS}s"
+          [ $st -le 1 ] && exit 0
+          [ $1 = builtin ] && { echo "FAIL builtin tests: status $st" >>$log.log; exit 0; }
+          : >$log.log
+          for f in $files; do
+              [ $SECONDS -gt 240 ] && { echo "FAIL $1: out of time at $f" >>$log.log; break; }
+              timeout -k 2 8 bin/tests.exe $f >$log.tmp 2>&1 </dev/null
+              st=$?
+              cat $log.tmp >>$log.log
+              [ $st -gt 1 ] && echo "FAIL $f: status $st" >>$log.log
+          done
+          exit 0
+          EOF
+          { echo builtin; ls results/shards | sed 's/^s\.//'; } | xargs -P 4 -L 1 bash results/one.sh
+          cat results/*.log | tr -d '\r' >results/log.txt
+          grep -a '^FAIL' results/log.txt | sort >results/fail.txt
+          head -80 results/fail.txt
+          all=$(wc -l <results/all.txt)
+          ran=$(awk '/^[0-9]+ specs,/ { n += $1 } END { print n+0 }' results/log.txt)
+          echo "== ran $ran of $all fixtures, $(wc -l <results/fail.txt) failures; built-in: $(tail -n 1 results/builtin.log)"
+          [ ! -s results/fail.txt ] && [ $ran = $all ] && grep -q ' 0 failed' results/builtin.log
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: vos
+          path: results/
+
+  win32:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: shell
+          path: bin
+      - name: Install w64devkit
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kit.7z.exe" "https://github.com/skeeto/w64devkit/releases/download/v$W64VERSION/w64devkit-x64-$W64VERSION.7z.exe"
+          7z x "$RUNNER_TEMP/kit.7z.exe" "-o$RUNNER_TEMP" -y >/dev/null
+      # For cases 014, 015 and 022 alone. Its host refuses some runners, so
+      # the first to get it caches it for the others.
+      - name: BusyBox from the cache
+        id: busybox
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/busybox
+          key: busybox-w64-FRP-6354-g5f09fb446
+      - name: Get a full BusyBox
+        if: ${{ !cancelled() && steps.busybox.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'busybox-download.exe'
+          Invoke-WebRequest 'https://frippery.org/files/busybox/busybox-w64-FRP-6354-g5f09fb446.exe' -OutFile $exe
+          $want = '95343c871869cc0ab57ecec26b2f9af0370eb9c954f7e5ddd017163e4e0d09a0'
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $want) { throw 'BusyBox checksum mismatch' }
+          # The directory only now: an empty one would be cached
+          $dir = Join-Path $env:RUNNER_TEMP 'busybox'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Move-Item $exe (Join-Path $dir 'busybox.exe')
+      - name: t/win32
+        shell: bash
+        run: |
+          set -o pipefail
+          export PATH="$(cygpath -u "$RUNNER_TEMP")/busybox:$(cygpath -u "$RUNNER_TEMP")/w64devkit/bin:$PATH"
+          mkdir -p C:/scratch/bin
+          cp bin/unabashed.exe C:/scratch/bin/unabashed.exe
+          tests=$(ls t/win32/[0-9]*.sh)
+          if [ ! -e "$RUNNER_TEMP/busybox/busybox.exe" ]; then
+              echo "::warning::no full BusyBox: t/win32 014, 015 and 022 not run"
+              tests=$(ls t/win32/[0-9]*.sh | grep -vE '(014|015|022)-')
+          fi
+          sh t/win32/run -s C:/scratch/bin/unabashed.exe -x C:/scratch/ub-win $tests 2>&1 | tee win32.txt | tail -60
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: win32
+          path: win32.txt

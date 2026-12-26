@@ -44,14 +44,8 @@ project(unabashed LANGUAGES C CXX)
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "unabashed targets Windows x64 only; use an x86_64 MinGW toolchain")
 endif()
-# cl.exe and clang-cl build the shell and its VOS tests alone
-# (cmake/msvc.cmake)
-if(MSVC AND PROJECT_IS_TOP_LEVEL)
-  include(cmake/msvc.cmake)
-  return()
-endif()
-if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  message(FATAL_ERROR "unabashed needs GCC or Clang (MinGW), or, for the shell alone, MSVC")
+if(MSVC OR NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  message(FATAL_ERROR "unabashed needs GCC or Clang (MinGW)")
 endif()
 include(CheckCXXSourceCompiles)
 check_cxx_source_compiles("
@@ -64,6 +58,10 @@ if(NOT UNABASHED_X64)
 endif()
 
 set(UNABASHED_FLAGS -fno-exceptions -fno-rtti -fno-threadsafe-statics)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  # It makes a loop over UTF-16 a call to wcslen, which only a CRT has
+  list(APPEND UNABASHED_FLAGS -fno-builtin-wcslen)
+endif()
 
 add_library(libunabashed OBJECT libunabashed_win32.cpp)
 add_library(unabashed::unabashed ALIAS libunabashed)

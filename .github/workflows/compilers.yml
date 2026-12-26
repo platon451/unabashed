@@ -1,15 +1,14 @@
-# The whole benchmark suite for the shell as GCC (w64devkit), cl.exe,
-# clang-cl and that same clang for MinGW (clanggnu) build it, all at -O2
-# from one commit. Each job measures the four on its own runner: compare within a job only. The report job's
-# summary has the tables. Runs on a push to msvc that changes this file,
-# and by hand once it is on the default branch.
+# The whole benchmark suite for the shell as GCC (w64devkit) and clang
+# for MinGW (Visual Studio's clang; GCC links) build it, both at -O2 from
+# one commit. Each job measures both on its own runner: compare within a
+# job only. The report job's summary has the tables. Runs on a push to a
+# branch named compilers, and by hand once it is on the default branch.
 name: compilers
 
 on:
   workflow_dispatch:
   push:
-    branches: [msvc]
-    paths: [.github/workflows/compilers.yml]
+    branches: [compilers]
 
 permissions:
   contents: read
@@ -27,36 +26,24 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - name: cl.exe and clang-cl
-        shell: cmd
-        run: |
-          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -prerelease -products * -property installationPath`) do set "VS=%%i"
-          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          set "PATH=%VS%\VC\Tools\Llvm\x64\bin;%PATH%"
-          mkdir out\cl out\clangcl out\clanggnu out\gcc
-          cl 2>&1 | findstr Version >out\info.txt
-          clang-cl --version | findstr version >>out\info.txt
-          cmake -B b1 -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl || exit /b 1
-          cmake --build b1 --target unabashed || exit /b 1
-          cmake -B b2 -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl || exit /b 1
-          cmake --build b2 --target unabashed || exit /b 1
-          copy b1\unabashed.exe out\cl\bash.exe
-          copy b2\unabashed.exe out\clangcl\bash.exe
-          rem The same clang in GCC's mode; the next step links with GCC
-          clang --driver-mode=g++ --target=x86_64-w64-windows-gnu -std=c++20 -fno-exceptions -O2 -c -o clanggnu.o main_win32.cpp || exit /b 1
-      - name: GCC, and w64devkit for the other jobs
+      - name: Build
         shell: bash
         run: |
           set -euo pipefail
           curl -fsSL --retry 3 -o kit.7z.exe "https://github.com/skeeto/w64devkit/releases/download/v$W64VERSION/w64devkit-x64-$W64VERSION.7z.exe"
           7z x kit.7z.exe "-o$RUNNER_TEMP" -y >/dev/null
           export PATH="$(cygpath -u "$RUNNER_TEMP")/w64devkit/bin:$PATH"
+          mkdir -p out/gcc out/clang
+          vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -prerelease -products '*' -property installationPath)
+          clang="$(cygpath -u "$vs")/VC/Tools/Llvm/x64/bin/clang.exe"
+          "$clang" --version | head -n 1 >out/info.txt
+          "$clang" --driver-mode=g++ --target=x86_64-w64-windows-gnu -std=c++20 -fno-exceptions -fno-builtin-wcslen -O2 -c -o clang.o main_win32.cpp
           gcc -nostartfiles -fno-exceptions -O2 -s -o out/gcc/bash.exe main_win32.cpp
-          gcc -nostartfiles -s -o out/clanggnu/bash.exe clanggnu.o
+          gcc -nostartfiles -s -o out/clang/bash.exe clang.o
           g++ -std=c++20 -municode -O2 -s -o out/argv.exe tools/argv.cpp
           gcc --version | head -n 1 >>out/info.txt
           echo "commit $(git rev-parse --short HEAD)" >>out/info.txt
-          for c in gcc cl clangcl clanggnu; do
+          for c in gcc clang; do
               echo "$c $(stat -c %s out/$c/bash.exe) bytes" >>out/info.txt
               out/$c/bash.exe -c '(exit 3); [ $? = 3 ] && echo ok'
               out/$c/bash.exe t/exec/1059-arith-stack.sh 2>/dev/null | grep -x 'nested 1'
@@ -99,12 +86,12 @@ jobs:
           export BASH_COMPLETION="$(cygpath -m "$temp/bash-completion")/bash_completion"
           export BENCH_ARGV="$temp/argv"
           root=$(cygpath -m "$GITHUB_WORKSPACE")/bin
-          g=$root/gcc/bash.exe c=$root/cl/bash.exe k=$root/clangcl/bash.exe m=$root/clanggnu/bash.exe
+          g=$root/gcc/bash.exe c=$root/clang/bash.exe
           for r in 1 2; do
-              sh bench/run "$g" "$c" "$k" "$m"
-              sh bench/run "$m" "$k" "$c" "$g"
-              sh bench/run "$c" "$g" "$m" "$k"
-              sh bench/run "$k" "$m" "$g" "$c"
+              sh bench/run "$g" "$c"
+              sh bench/run "$c" "$g"
+              sh bench/run "$c" "$g"
+              sh bench/run "$g" "$c"
               BENCH=${BENCH/b12 /}  # half a minute of cat launches: once
           done 2>&1 | tee results/run-${{ matrix.machine }}.txt
       - uses: actions/upload-artifact@v5
@@ -136,7 +123,7 @@ jobs:
           root=$(cygpath -m "$GITHUB_WORKSPACE")/bin
           work=$(cygpath -m "$RUNNER_TEMP")/ub-bench
           for pass in 1 2; do
-              for s in "$root/gcc/bash.exe" "$root/cl/bash.exe" "$root/clangcl/bash.exe" "$root/clanggnu/bash.exe" "$GITBASH"; do
+              for s in "$root/gcc/bash.exe" "$root/clang/bash.exe" "$GITBASH"; do
                   echo "== pass $pass: $s"
                   sh bench/agent/run -n 5 -d "$root/gcc/bash.exe" "$work" "$s"
               done
@@ -170,9 +157,8 @@ jobs:
           $root = $env:GITHUB_WORKSPACE
           $env:PATH = "$(Split-Path $env:GITBASH);$env:PATH"
           python bench/bash_bench.py --repo $root --git $env:GITBASH `
-            --shell "gcc=$root\bin\gcc\bash.exe" --shell "cl=$root\bin\cl\bash.exe" `
-            --shell "clangcl=$root\bin\clangcl\bash.exe" --shell "clanggnu=$root\bin\clanggnu\bash.exe" `
-            --only git-lean,gcc,cl,clangcl,clanggnu --baseline gcc --runs 10 `
+            --shell "gcc=$root\bin\gcc\bash.exe" --shell "clang=$root\bin\clang\bash.exe" `
+            --only git-lean,gcc,clang --baseline gcc --runs 10 `
             --console ${{ matrix.console }} `
             --out results/bash_bench 2>&1 | Tee-Object -FilePath results/forms-${{ matrix.console }}.txt
           exit $LASTEXITCODE
@@ -198,8 +184,8 @@ jobs:
               for name in sorted(glob.glob('in/' + pattern)):
                   data = open(name, 'rb').read()
                   yield data.decode('utf-16' if data[:2] == b'\xff\xfe' else 'utf-8', 'replace')
-          shells = ['gcc', 'cl', 'clangcl', 'clanggnu']
-          out = ['# GCC, cl.exe, clang-cl and clang for MinGW', '', '```', *read('shells/info.txt'), '```']
+          shells = ['gcc', 'clang']
+          out = ['# GCC and clang for MinGW', '', '```', *read('shells/info.txt'), '```']
           for i, text in enumerate(read('throughput-*/run-*.txt'), 1):
               t, ratios = {}, {s: [] for s in shells[1:]}
               out += ['', '## bench/run, machine %d: median seconds of 8' % i, '']
@@ -209,7 +195,7 @@ jobs:
                   m = re.match(r'(\w+)\s+\S*/bin/(\w+)/bash\.exe\s+([\d.]+)s$', line.strip())
                   if m:
                       t.setdefault(m[1], {}).setdefault(m[2], []).append(float(m[3]))
-              out += ['', '| benchmark | gcc | cl | | clang-cl | | clang-mingw | |', '|---' + '|---:'*7 + '|']
+              out += ['', '| benchmark | gcc | clang | |', '|---' + '|---:'*3 + '|']
               for name, v in t.items():
                   if any(s not in v for s in shells):
                       continue

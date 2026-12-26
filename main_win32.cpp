@@ -5,9 +5,6 @@
 #include "src/unabashed.cpp"
 #include "src/win32.cpp"
 
-#if UB_MSVC
-#include "src/msvccrt.cpp"
-#else
 // GCC emits calls to these even without a CRT. Defining them keeps
 // msvcrt.dll out of the imports.
 // Short lengths use overlapping head and tail stores; rep movsb and rep
@@ -119,7 +116,6 @@ extern "C" i32 memcmp(void const *a, void const *b, uz len)
     return 0;
 }
 
-#endif
 
 static Os *ctrlos;  // the one Os, for the console handler and os_oom
 
@@ -167,11 +163,7 @@ static OsVtable const *osvtable(Os *)
 static b32 ctrlcignored()
 {
     byte *peb = 0;
-#if UB_MSVC
-    peb = (byte *)__readgsqword(0x60);
-#else
     __asm volatile ("mov %%gs:0x60, %0" : "=r"(peb));
-#endif
     byte *params = 0;
     __builtin_memcpy(&params, peb+0x20, sizeof(params));
     u32 flags = 0;

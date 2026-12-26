@@ -1,7 +1,7 @@
 // Foundation: types, arenas, strings, buffers, maps, sorting
 // This is free and unencumbered software released into the public domain.
 
-#if defined(_WIN32) && !defined(__x86_64__) && !defined(_M_X64)
+#if defined(_WIN32) && !defined(__x86_64__)
 #error unabashed requires Windows x64
 #endif
 static_assert(sizeof(void *) == 8, "unabashed requires 64-bit pointers");
@@ -16,25 +16,7 @@ using iz   = decltype((u8 *)0 - (u8 *)0);
 using uz   = decltype(sizeof(0));
 using byte = decltype('0');
 
-// cl.exe itself, not clang-cl
-#ifndef UB_MSVC
-#  if defined(_MSC_VER) && !defined(__clang__)
-#    define UB_MSVC 1
-#  else
-#    define UB_MSVC 0
-#  endif
-#endif
-#if UB_MSVC
-#include "msvc.cpp"
-#endif
-
-#if UB_MSVC
-// Only a hint, and a dangerous one here: cl.exe 19.52 compiled the loop
-// around an inlined assert to an endless one (dropsplitcr).
-#  define assert(c)  ((void)0)
-#else
-#  define assert(c)  while (!(c)) __builtin_unreachable()
-#endif
+#define assert(c)   while (!(c)) __builtin_unreachable()
 #define countof(a)  (iz)(sizeof(a) / sizeof(*(a)))
 
 // Only the library's root defines UB_LIBRARY as 1. Code for the library
@@ -147,24 +129,14 @@ asm (
 );
 #define jmpset(b)   jmpsetasm(&(b))
 #define jmpback(b)  jmpbackasm(&(b))
-#elif UB_MSVC
-// Likewise for cl.exe, all registers that x64 Windows preserves
-// (msvc_amd64.asm), by the CRT's name, which tells cl.exe that the call
-// returns twice.
-struct JmpBuf { void *r[32]; };
-extern "C" i32 _setjmp(void *);
-extern "C" [[noreturn]] void jmpbackasm(void *);
-#define jmpset(b)   _setjmp((b).r)
-#define jmpback(b)  jmpbackasm((b).r)
 #elif __clang__ && _WIN32
-// Likewise for clang on Windows x64, MinGW's and clang-cl: the frame
-// address its __builtin_setjmp stores is not the biased rbp of a Win64
-// frame, but __builtin_longjmp loads it into rbp (clang 22.1).
+// Likewise for clang on Windows x64: the frame address that its
+// __builtin_setjmp stores is not the biased rbp of a Win64 frame, but
+// __builtin_longjmp loads it into rbp (clang 22.1).
 struct JmpBuf { void *r[32]; };
 extern "C" [[gnu::returns_twice]] i32 jmpsetasm(JmpBuf *) asm("jmpsetasm");
 extern "C" [[noreturn]] void jmpbackasm(JmpBuf *) asm("jmpbackasm");
 asm (
-    "        .att_syntax\n"  // clang-cl starts in Intel's
     "        .text\n"
     "        .p2align 4\n"
     "jmpsetasm:\n"

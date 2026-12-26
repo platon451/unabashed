@@ -305,21 +305,9 @@ static i32 applethead(Shell *sh, Arena a, Applet *p, i32 input)
     return 0;
 }
 
-// Newlines in s, sixteen bytes at a time (eight without vector types).
+// Newlines in s, sixteen bytes at a time.
 static iz countlines(Str s)
 {
-#if UB_MSVC
-    iz  n    = 0;
-    iz  i    = 0;
-    u64 ones = 0x0101010101010101;
-    for (; s.len-i >= 8; i += 8) {
-        u64 v;
-        __builtin_memcpy(&v, s.data+i, sizeof(v));
-        v ^= ones * '\n';                                   // matches are zero
-        v  = ~(((v & ones*0x7f) + ones*0x7f) | v) & ones*0x80;  // only they get 0x80
-        n += (iz)((v>>7)*ones >> 56);
-    }
-#else
     typedef u8 Vec __attribute__((vector_size(16)));
     iz n = 0;
     iz i = 0;
@@ -333,7 +321,6 @@ static iz countlines(Str s)
         }
         for (i32 k = 0; k < (i32)sizeof(Vec); k++) n += sums[k];
     }
-#endif
     for (; i < s.len; i++) n += s[i] == '\n';
     return n;
 }
