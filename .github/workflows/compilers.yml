@@ -1,5 +1,5 @@
 # The whole benchmark suite for the shell as GCC (w64devkit), cl.exe,
-# clang-cl and the same clang for MinGW (clanggnu) build it, all at -O2
+# clang-cl and that same clang for MinGW (clanggnu) build it, all at -O2
 # from one commit. Each job measures the four on its own runner: compare within a job only. The report job's
 # summary has the tables. Runs on a push to msvc that changes this file,
 # and by hand once it is on the default branch.
