@@ -21,21 +21,44 @@ permissions:
   contents: write
 
 jobs:
+  # As clang.yml tests it: clang for MinGW compiles (Visual Studio's, the
+  # newest on the image), w64devkit's GCC links. No other compiler may
+  # stand in: any failure here stops the release.
   windows:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
+    env:
+      W64VERSION: 2.12.1
     steps:
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0  # history and tags, for git describe
 
       - name: Build bash.exe
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64
-          cmake -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw64.cmake
-          cmake --build build --target unabashed
-          test -f build/unabashed.exe
-          cp build/unabashed.exe bash.exe
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kit.7z.exe" "https://github.com/skeeto/w64devkit/releases/download/v$W64VERSION/w64devkit-x64-$W64VERSION.7z.exe"
+          7z x "$RUNNER_TEMP/kit.7z.exe" "-o$RUNNER_TEMP" -y >/dev/null
+          vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -prerelease -products '*' -property installationPath)
+          clang="$(cygpath -u "$vs")/VC/Tools/Llvm/x64/bin/clang.exe"
+          "$clang" --version | head -n 1
+          build=$(cygpath -m "$RUNNER_TEMP")/build
+          mkdir -p "$build"
+          cmake "-DSRC=$(cygpath -m "$PWD")" "-DOUT=$build/unabashed_describe.h" -P cmake/describe.cmake
+          cat "$build/unabashed_describe.h"
+          "$clang" --driver-mode=g++ --target=x86_64-w64-windows-gnu -std=c++20 \
+              -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-builtin-wcslen \
+              -O2 "-I$build" -c -o "$build/shell.o" main_win32.cpp
+          export PATH="$(cygpath -u "$RUNNER_TEMP")/w64devkit/bin:$PATH"
+          gcc -nostartfiles -s -o bash.exe "$build/shell.o"
+          objdump -p bash.exe | grep 'DLL Name' | tee "$build/dlls.txt"
+          ! grep -vi 'kernel32' "$build/dlls.txt"
+          ls -l bash.exe
+          ./bash.exe --version | head -n 2
+          # It names the commit it was built from
+          describe=$(git describe --always)
+          ./bash.exe --version | grep -F "${describe#v}"
 
       - uses: actions/upload-artifact@v5
         with:
