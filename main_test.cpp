@@ -284,7 +284,13 @@ static b32 expectint(Test *t, Str name, i64 got, i64 want)
 // Each shell's stack budget (OsInfo.stack) otherwise: room for bash's
 // recursion limits in arithmetic, whose subscripts expand at every
 // level (t/exec/981), within the main thread's stack and a vproc's.
+// On Windows clang's frames need twice as much there: expandbraced's
+// alone is 3.8 KiB (t/exec/1059).
+#if __clang__ && _WIN32
+enum : iz { VOSSTACK = (iz)1<<23 };
+#else
 enum : iz { VOSSTACK = (iz)1<<22 };
+#endif
 
 // Each shell's arena reservations (OsInfo.reserve): twice its stack
 // budget, as a level of function recursion keeps more in its arena
