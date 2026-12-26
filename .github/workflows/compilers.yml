@@ -59,6 +59,7 @@ jobs:
           for c in gcc cl clangcl clanggnu; do
               echo "$c $(stat -c %s out/$c/bash.exe) bytes" >>out/info.txt
               out/$c/bash.exe -c '(exit 3); [ $? = 3 ] && echo ok'
+              out/$c/bash.exe t/exec/1059-arith-stack.sh 2>/dev/null | grep -x 'nested 1'
           done
           cat out/info.txt
       - uses: actions/upload-artifact@v5

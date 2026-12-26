@@ -156,15 +156,71 @@ extern "C" i32 _setjmp(void *);
 extern "C" [[noreturn]] void jmpbackasm(void *);
 #define jmpset(b)   _setjmp((b).r)
 #define jmpback(b)  jmpbackasm((b).r)
-#elif defined(_MSC_VER)
-// clang-cl shares cl.exe's: its __builtin_setjmp stores the frame's
-// address, not the biased rbp of a Win64 frame, which __builtin_longjmp
-// then loads into rbp (seen in clang 22.1).
+#elif __clang__ && _WIN32
+// Likewise for clang on Windows x64, MinGW's and clang-cl: the frame
+// address its __builtin_setjmp stores is not the biased rbp of a Win64
+// frame, but __builtin_longjmp loads it into rbp (clang 22.1).
 struct JmpBuf { void *r[32]; };
-extern "C" [[gnu::returns_twice]] i32 jmpsetasm(void *);
-extern "C" [[noreturn]] void jmpbackasm(void *);
-#define jmpset(b)   jmpsetasm((b).r)
-#define jmpback(b)  jmpbackasm((b).r)
+extern "C" [[gnu::returns_twice]] i32 jmpsetasm(JmpBuf *) asm("jmpsetasm");
+extern "C" [[noreturn]] void jmpbackasm(JmpBuf *) asm("jmpbackasm");
+asm (
+    "        .text\n"
+    "        .p2align 4\n"
+    "jmpsetasm:\n"
+    "        mov   %rbx, 0(%rcx)\n"
+    "        mov   %rbp, 8(%rcx)\n"
+    "        mov   %rsi, 16(%rcx)\n"
+    "        mov   %rdi, 24(%rcx)\n"
+    "        mov   %r12, 32(%rcx)\n"
+    "        mov   %r13, 40(%rcx)\n"
+    "        mov   %r14, 48(%rcx)\n"
+    "        mov   %r15, 56(%rcx)\n"
+    "        lea   8(%rsp), %rax\n"
+    "        mov   %rax, 64(%rcx)\n"
+    "        mov   (%rsp), %rax\n"
+    "        mov   %rax, 72(%rcx)\n"
+    "        stmxcsr 80(%rcx)\n"
+    "        fnstcw 84(%rcx)\n"
+    "        movups %xmm6, 96(%rcx)\n"
+    "        movups %xmm7, 112(%rcx)\n"
+    "        movups %xmm8, 128(%rcx)\n"
+    "        movups %xmm9, 144(%rcx)\n"
+    "        movups %xmm10, 160(%rcx)\n"
+    "        movups %xmm11, 176(%rcx)\n"
+    "        movups %xmm12, 192(%rcx)\n"
+    "        movups %xmm13, 208(%rcx)\n"
+    "        movups %xmm14, 224(%rcx)\n"
+    "        movups %xmm15, 240(%rcx)\n"
+    "        xor   %eax, %eax\n"
+    "        ret\n"
+    "jmpbackasm:\n"
+    "        mov   0(%rcx), %rbx\n"
+    "        mov   8(%rcx), %rbp\n"
+    "        mov   16(%rcx), %rsi\n"
+    "        mov   24(%rcx), %rdi\n"
+    "        mov   32(%rcx), %r12\n"
+    "        mov   40(%rcx), %r13\n"
+    "        mov   48(%rcx), %r14\n"
+    "        mov   56(%rcx), %r15\n"
+    "        ldmxcsr 80(%rcx)\n"
+    "        fldcw 84(%rcx)\n"
+    "        movups 96(%rcx), %xmm6\n"
+    "        movups 112(%rcx), %xmm7\n"
+    "        movups 128(%rcx), %xmm8\n"
+    "        movups 144(%rcx), %xmm9\n"
+    "        movups 160(%rcx), %xmm10\n"
+    "        movups 176(%rcx), %xmm11\n"
+    "        movups 192(%rcx), %xmm12\n"
+    "        movups 208(%rcx), %xmm13\n"
+    "        movups 224(%rcx), %xmm14\n"
+    "        movups 240(%rcx), %xmm15\n"
+    "        mov   72(%rcx), %rdx\n"
+    "        mov   64(%rcx), %rsp\n"
+    "        mov   $1, %eax\n"
+    "        jmp   *%rdx\n"
+);
+#define jmpset(b)   jmpsetasm(&(b))
+#define jmpback(b)  jmpbackasm(&(b))
 #else
 struct JmpBuf { void *r[5]; };
 #define jmpset(b)   __builtin_setjmp((b).r)

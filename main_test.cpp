@@ -2478,9 +2478,10 @@ int main(int argc, char **argv)
     static Os os = {};
     byte base = 0;
     stackbase = &base;
-    os.heapcap         = (iz)1<<31;  // half for the shells: room for background
+    os.heapcap         = VOSSTACK<<9;  // half for the shells: room for background
                                      // vprocs, and the images of jobs not yet
-                                     // started (read2.sub has some 50 at once)
+                                     // started (read2.sub has some 50 at once),
+                                     // each VOSRESERVE or so
     os.heap            = (byte *)malloc((uz)os.heapcap);
     #if __APPLE__
     // An image's words are audited for addresses outside it in the heap
