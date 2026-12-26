@@ -45,6 +45,10 @@ jobs:
           "$clang" --version | head -n 1
           build=$(cygpath -m "$RUNNER_TEMP")/build
           mkdir -p "$build"
+          # checkout leaves the tag lightweight, which git describe skips
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+              git fetch --force origin "+$GITHUB_REF:$GITHUB_REF"
+          fi
           cmake "-DSRC=$(cygpath -m "$PWD")" "-DOUT=$build/unabashed_describe.h" -P cmake/describe.cmake
           cat "$build/unabashed_describe.h"
           "$clang" --driver-mode=g++ --target=x86_64-w64-windows-gnu -std=c++20 \
@@ -58,7 +62,8 @@ jobs:
           ./bash.exe --version | head -n 2
           # It names the commit it was built from
           describe=$(git describe --always)
-          ./bash.exe --version | grep -F "${describe#v}"
+          [ "$GITHUB_REF_TYPE" != tag ] || describe=$GITHUB_REF_NAME
+          ./bash.exe --version | tr -d '\r' | grep -xF "unabashed ${describe#v}"
 
       - uses: actions/upload-artifact@v5
         with:
