@@ -17,7 +17,7 @@
 //
 // This is free and unencumbered software released into the public domain.
 
-#define VERSION "1.10.1"
+#define VERSION "1.11.0"
 
 #ifndef UNABASHED_DESCRIBE
 #  if __has_include("unabashed_describe.h")
