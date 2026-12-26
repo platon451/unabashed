@@ -2149,6 +2149,20 @@ static void plt_submit(Os *os, Io *io)
         io->done = 1;
         return;
     }
+    u8 kind = io->op==IO_READ && io->len ? fdkind(os, (i32)io->h) : FK_UNKNOWN;
+    if (kind==FK_FIFO || kind==FK_NFIFO) {
+        // read takes a pipe a byte at a time. While data is waiting, skip
+        // the poll: FIONREAD then read, as in tryio, and nothing between
+        // them in which another reader could empty the pipe
+        i32 avail = 0;
+        if (!ioctl((i32)io->h, FIONREAD, &avail) && avail>0) {
+            iz n     = plt_read(os, io->h, io->buf, io->len<avail ? io->len : avail);
+            io->done = 1;
+            io->n    = n<0 ? 0 : n;
+            io->err  = n<0 ? coreerr(errno) : 0;
+            return;
+        }
+    }
     if (tryio(io, isproc(io) ? 1 : pollnow(io, 0))) {
         io->done = 1;
         return;
