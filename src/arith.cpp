@@ -31,6 +31,9 @@ struct ArithEnv {
     // the recursion and nesting limits span them. Under set -u, bash
     // reports a missing array before evaluating its subscript.
     Str  (*get)(void *ctx, ArithRef *, b32 *isset, Arena *);
+    // Optional: fast path returning an integer directly for a plain scalar
+    // without subscripts. Return 1 if *out was filled, 0 to fall back to get.
+    b32  (*getint)(void *ctx, ArithRef *, i64 *out);
     // Assign a value; return an error message (no prefix) or a null Str.
     Str  (*set)(void *ctx, ArithRef *, i64 value, Arena *);
     b32  nounset;  // set -u: an unset variable is an error
@@ -591,6 +594,12 @@ static i64 arithevalident(ArithExpr *x, ArithRef *ref)
         return 0;
     }
     ArithEnv *env = c->env;
+    if (env->getint && !ref->hassub && env->depth < ARITH_MAXDEPTH) {
+        i64 num = 0;
+        if (env->getint(env->ctx, ref, &num)) {
+            return num;
+        }
+    }
     b32 isset = 1;
     Str v = env->get(env->ctx, ref, &isset, c->a);
     if (!isset && env->nounset) {

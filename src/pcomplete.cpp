@@ -941,8 +941,8 @@ static Slice<Str> pcfunction(Shell *sh, Arena *a, CompSpec *cs, PcCtx *x,
     } else if (v && v->arr && !v->arr->bucket) {
         Array *arr = v->arr;
         for (iz i = 0; i < arr->len; i++) m = push(a, m, clone(a, arr->e[i].val));
-    } else if (v && !v->arr && v->str.data) {
-        m = push(a, m, clone(a, v->str));
+    } else if (v && !v->arr && (v->str.data || v->hasnum)) {
+        m = push(a, m, v->hasnum && !v->str.data ? fmti64(a, v->num) : clone(a, v->str));
     }
     if (v) unsetvar(sh, "COMPREPLY", 1);
     return m;

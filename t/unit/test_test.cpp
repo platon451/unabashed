@@ -49,6 +49,7 @@ struct Fake {
 
 static Stat fakestat(void *ctx, Str path, b32 follow)
 {
+    follow &= 1;
     Fake *f = (Fake *)ctx;
     for (iz i = 0; i < f->nstats; i++) {
         if (f->stats[i].name==path && f->stats[i].follow==follow) {

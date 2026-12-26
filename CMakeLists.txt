@@ -1,10 +1,8 @@
 # unabashed: the shell, its tests, and libunabashed, the shell as a
 # library (unabashed.h, notes/library.md).
 #
-# No build system is needed for a plain build: each executable is one
-# compiler command, given in the header of its root, the main_*.cpp for
-# the platform (main_linux.cpp, main_darwin.cpp, main_win32.cpp). CMake
-# builds everything at once, and gives hosts the library.
+# For a standalone Windows x64 build see main_win32.cpp. CMake builds
+# everything at once, and gives hosts the library.
 #
 # --version names the commit built, as git describe does: CMake writes
 # it at each build, and git archive fills it into a tarball's
@@ -13,7 +11,7 @@
 #
 # As a subproject (FetchContent or add_subdirectory) it defines only the
 # library, target libunabashed with the alias unabashed::unabashed: an
-# object library of the platform's libunabashed_*.cpp, with unabashed.h
+# object library of libunabashed_win32.cpp, with unabashed.h
 # on its include path, needing GCC or Clang.
 #
 #   FetchContent_Declare(unabashed URL ... URL_HASH SHA256=...)
@@ -29,14 +27,13 @@
 # flags whatever the build type:
 #
 #   cmake -B build -G Ninja && cmake --build build
+#   cmake --build build --target fast       # development shell (fast.exe)
+#   cmake --build build --target fast-check # quick vos tests; sh tools/fast-check for fixtures
 #   cmake --build build --target check      # the tests (vos)
 #   cmake --build build --target check-lib  # the library's objects and hosts
 #   cmake --build build --target dist       # HEAD as unabashed-DATE-HASH.tar.gz
 #
-# Windows, cross or native, in its own build directory:
-#   -DCMAKE_TOOLCHAIN_FILE=cmake/mingw64.cmake  x64: unabashed.exe, ubhost.exe ...
-#   -DCMAKE_TOOLCHAIN_FILE=cmake/mingw32.cmake  i686 for XP: unabashed32.exe,
-#                                               ubhost32.exe, ubtiny.exe ...
+# To cross-compile, add -DCMAKE_TOOLCHAIN_FILE=cmake/mingw64.cmake
 # Fuzzing (AFL++, main_fuzz.cpp):
 #   -DCMAKE_CXX_COMPILER=afl-clang-fast++ -DUNABASHED_FUZZ=ON
 #
@@ -44,37 +41,36 @@
 cmake_minimum_required(VERSION 3.21)
 project(unabashed LANGUAGES C CXX)
 
-if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  message(FATAL_ERROR "unabashed needs GCC or Clang (MinGW on Windows)")
+if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+  message(FATAL_ERROR "unabashed targets Windows x64 only; use an x86_64 MinGW toolchain")
 endif()
-
-# The platform: its roots are main_${UNABASHED_OS}.cpp and
-# libunabashed_${UNABASHED_OS}.cpp
-if(WIN32)
-  set(UNABASHED_OS win32)
-elseif(APPLE)
-  set(UNABASHED_OS darwin)
-elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  set(UNABASHED_OS linux)
-else()
-  message(FATAL_ERROR "unabashed builds for Linux, macOS and Windows")
+if(MSVC OR NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  message(FATAL_ERROR "unabashed needs GCC or Clang (MinGW)")
+endif()
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles("
+  #ifndef __x86_64__
+  #error Expected an x86_64 target
+  #endif
+  int main() { return 0; }" UNABASHED_X64)
+if(NOT UNABASHED_X64)
+  message(FATAL_ERROR "unabashed requires an x86_64 compiler target")
 endif()
 
 set(UNABASHED_FLAGS -fno-exceptions -fno-rtti -fno-threadsafe-statics)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  # It makes a loop over UTF-16 a call to wcslen, which only a CRT has
+  list(APPEND UNABASHED_FLAGS -fno-builtin-wcslen)
+endif()
 
-add_library(libunabashed OBJECT libunabashed_${UNABASHED_OS}.cpp)
+add_library(libunabashed OBJECT libunabashed_win32.cpp)
 add_library(unabashed::unabashed ALIAS libunabashed)
 set_target_properties(libunabashed PROPERTIES CXX_STANDARD 20
                       CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_compile_options(libunabashed PRIVATE ${UNABASHED_FLAGS})
 target_include_directories(libunabashed INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
-if(WIN32)
-  # Plus memcpy, memmove, memset, memcmp and strlen from the host
-  target_link_libraries(libunabashed INTERFACE kernel32)
-else()
-  find_package(Threads REQUIRED)
-  target_link_libraries(libunabashed INTERFACE Threads::Threads)
-endif()
+# Plus memcpy, memmove, memset, memcmp and strlen from the host
+target_link_libraries(libunabashed INTERFACE kernel32)
 
 if(NOT PROJECT_IS_TOP_LEVEL)
   return()
@@ -95,29 +91,11 @@ set(WARN -Wall -Wextra -Wconversion -Wno-sign-conversion
          -Wno-unused-parameter -Wno-unused-function)
 set(DEBUG -g3 -fsanitize=undefined -fsanitize-trap)
 set(CWARN -Wall -Wextra -Wno-missing-field-initializers)
-set(BITS32 OFF)
-if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
-  set(BITS32 ON)
-endif()
-# 32-bit Windows programs load on XP (subsystem 5.1); the i686 shell's
-# programs are named *32.exe, so that t/win32 finds the 32-bit sibling.
-set(XP -Wl,--major-subsystem-version=5,--minor-subsystem-version=1)
-set(SUFFIX "")
-if(BITS32)
-  set(SUFFIX 32)
-endif()
-# A shell's options go to the link as well, as in its single compiler
-# command: on macOS the linker's output depends on -O.
-function(shell name source)  # name, then compile options
-  add_executable(${name} ${source})
+
+function(shell name)  # name, then compile options
+  add_executable(${name} main_win32.cpp)
   target_compile_options(${name} PRIVATE ${UNABASHED_FLAGS} ${WARN} ${ARGN})
-  target_link_options(${name} PRIVATE ${ARGN})
-  if(WIN32)
-    target_link_options(${name} PRIVATE -nostartfiles -static-libgcc)
-    if(BITS32)
-      target_link_options(${name} PRIVATE ${XP} -Wl,--large-address-aware)
-    endif()
-  endif()
+  target_link_options(${name} PRIVATE ${ARGN} -nostartfiles -static-libgcc)
 endfunction()
 
 # The commit the shell is built from, for --version (src/version.cpp):
@@ -135,34 +113,28 @@ function(described name)
   target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/describe)
 endfunction()
 
-shell(unabashed main_${UNABASHED_OS}.cpp -O2)
-# The debug build's frames are up to ten times larger: its fibers grow
-# to match (STACKSCALE), its main thread is the process's, so run it
-# under ulimit -s 65520 (macOS's ceiling) to reach bash's recursion
-# limits, in arithmetic for one, rather than its simulated SIGSEGV.
-shell(debug main_${UNABASHED_OS}.cpp ${DEBUG})
+shell(unabashed -O2)
+shell(debug ${DEBUG})
 target_link_options(unabashed PRIVATE -s)
-if(NOT WIN32)
-  target_link_options(unabashed PRIVATE -nostdlib++)
-endif()
 described(unabashed)
 described(debug)
-set_target_properties(unabashed PROPERTIES OUTPUT_NAME unabashed${SUFFIX})
-set_target_properties(debug PROPERTIES OUTPUT_NAME debug${SUFFIX})
 
-add_executable(tests main_test.cpp)
-target_compile_options(tests PRIVATE ${UNABASHED_FLAGS} ${WARN} ${DEBUG} -Og)
-target_link_options(tests PRIVATE ${DEBUG} -Og)
-if(WIN32)
-  # Room for bash's recursion depths in oracle runs (main_test.cpp)
-  target_link_options(tests PRIVATE -Wl,--stack,0x2000000)
-endif()
-set_target_properties(tests PROPERTIES OUTPUT_NAME tests${SUFFIX})
-if(BITS32)
-  # Not part of the i686 build, where it was never built: its vos and
-  # fakes warn there (-Wconversion)
-  set_target_properties(tests PROPERTIES EXCLUDE_FROM_ALL ON)
-endif()
+function(vos_tests name)
+  add_executable(${name} main_test.cpp)
+  # -Og keeps stack frames within the recursion tests' limits (main_test.cpp).
+  target_compile_options(${name} PRIVATE ${UNABASHED_FLAGS} ${WARN} ${ARGN} -Og)
+  target_link_options(${name} PRIVATE ${ARGN} -Og -Wl,--stack,0x2000000)
+endfunction()
+
+vos_tests(tests ${DEBUG})
+add_custom_target(check COMMAND tests DEPENDS tests VERBATIM)
+
+# Opt-in edit/test loop. Skip debug info, UBSan and the version stamp
+# so a commit alone doesn't recompile either unity translation unit.
+shell(fast -O0 -g0 -pipe)
+vos_tests(fast-tests -g0 -pipe)
+set_target_properties(fast fast-tests PROPERTIES EXCLUDE_FROM_ALL ON)
+add_custom_target(fast-check COMMAND fast-tests DEPENDS fast-tests VERBATIM)
 
 option(UNABASHED_FUZZ "Build fuzz from main_fuzz.cpp (AFL++ compiler)" OFF)
 if(UNABASHED_FUZZ)
@@ -171,76 +143,39 @@ if(UNABASHED_FUZZ)
   target_link_options(fuzz PRIVATE ${DEBUG})
 endif()
 
-if(WIN32)
-  # tools/argv.cpp keeps the CRT startup on purpose: it shows how
-  # msvcrt.dll splits a command line (tools/README.md)
-  add_executable(argv tools/argv.cpp)
-  target_compile_options(argv PRIVATE ${WARN} -O2 -municode)
-  target_link_options(argv PRIVATE -O2 -municode -s)
-  set_target_properties(argv PROPERTIES OUTPUT_NAME argv${SUFFIX})
-endif()
+# Keep CRT startup to show how msvcrt.dll splits a command line.
+add_executable(argv tools/argv.cpp)
+target_compile_options(argv PRIVATE ${WARN} -O2 -municode)
+target_link_options(argv PRIVATE -O2 -municode -s)
 
 
 # The library's checks: the objects (tools/check-lib), at -O2 and -O0,
 # and the hosts: ubhost (tools/ubhost.c), a drop-in for the shell with
-# --check; ubcollide, a C++ host that defines the shell's own names;
-# ubtiny, a CRT-free i686 host with no root or self.
+# --check; ubtiny, a CRT-free host with no root or self.
 
 target_compile_options(libunabashed PRIVATE ${WARN} -O2)
 described(libunabashed)
-add_library(libunabashed-O0 OBJECT libunabashed_${UNABASHED_OS}.cpp)
+add_library(libunabashed-O0 OBJECT libunabashed_win32.cpp)
 target_compile_options(libunabashed-O0 PRIVATE ${UNABASHED_FLAGS} ${WARN} -O0)
 
 # The C hosts link the object itself, not the target, so that CMake
 # links them as C, with no C++ runtime: they show that the library needs
 # none.
-add_executable(ubhost tools/ubhost.c)
-target_link_libraries(ubhost PRIVATE $<TARGET_OBJECTS:libunabashed>)
-add_dependencies(ubhost libunabashed)
-target_compile_options(ubhost PRIVATE -O2 ${CWARN})
-target_link_options(ubhost PRIVATE -O2)
-set_target_properties(ubhost PROPERTIES OUTPUT_NAME ubhost${SUFFIX})
-if(WIN32)
-  # No C runtime: ubhostw.c brings the mem* and strlen the library needs
-  target_link_options(ubhost PRIVATE -nostartfiles -nostdlib)
-  target_link_libraries(ubhost PRIVATE kernel32 advapi32 gcc)
-  if(BITS32)
-    target_link_options(ubhost PRIVATE ${XP} -Wl,--large-address-aware)
-    add_executable(ubtiny tools/ubtiny.c)
-    target_link_libraries(ubtiny PRIVATE $<TARGET_OBJECTS:libunabashed>)
-    add_dependencies(ubtiny libunabashed)
-    target_compile_options(ubtiny PRIVATE -O2 -Wall -Wextra)
-    target_link_options(ubtiny PRIVATE -O2 -nostartfiles -nostdlib ${XP})
-    target_link_libraries(ubtiny PRIVATE kernel32 gcc)
-  endif()
-else()
-  target_link_libraries(ubhost PRIVATE Threads::Threads)
-  add_executable(ubcollide tools/ubcollide.cpp)
-  target_compile_options(ubcollide PRIVATE ${UNABASHED_FLAGS})  # unoptimized, as its object
-  target_link_options(ubcollide PRIVATE -nostdlib++)
-  target_link_libraries(ubcollide PRIVATE libunabashed-O0 Threads::Threads)
-  target_include_directories(ubcollide PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-endif()
+foreach(host IN ITEMS ubhost ubtiny)
+  add_executable(${host} tools/${host}.c)
+  target_link_libraries(${host} PRIVATE $<TARGET_OBJECTS:libunabashed> kernel32 gcc)
+  add_dependencies(${host} libunabashed)
+  target_compile_options(${host} PRIVATE -O2 ${CWARN})
+  target_link_options(${host} PRIVATE -O2 -nostartfiles -nostdlib)
+endforeach()
+target_link_libraries(ubhost PRIVATE advapi32)
 
 set(checklib env NM=${CMAKE_NM} OBJDUMP=${CMAKE_OBJDUMP}
     sh ${CMAKE_CURRENT_SOURCE_DIR}/tools/check-lib
     $<TARGET_OBJECTS:libunabashed> $<TARGET_OBJECTS:libunabashed-O0>)
-if(WIN32)
-  # Built for Windows, perhaps elsewhere: the hosts are built, not run
-  set(hosts ubhost)
-  if(BITS32)
-    list(APPEND hosts ubtiny)
-  endif()
-  add_custom_target(check-lib COMMAND ${checklib} DEPENDS ${hosts} VERBATIM)
-else()
-  add_custom_target(check-lib
-    COMMAND ${checklib}
-    COMMAND ubcollide
-    COMMAND ubhost -c "echo $((6*7)) | grep -q 42"
-    DEPENDS ubhost ubcollide VERBATIM)
-endif()
-
-add_custom_target(check COMMAND tests DEPENDS tests VERBATIM)
+# Cross builds can inspect the objects but cannot run the hosts.
+add_custom_target(check-lib COMMAND ${checklib}
+                  DEPENDS libunabashed-O0 ubhost ubtiny VERBATIM)
 
 # What w64devkit's Dockerfile takes: the committed tree, named after the
 # commit's date and hash

@@ -120,37 +120,19 @@ static void flushw(Os *os)
 static Os *sigos;  // for the signal handler, os_oom and exits
 
 // Signal masks, set by a handler (or by another thread, in the library)
-// and taken by the shell. Where a 64-bit atomic would take a lock
-// (32-bit PowerPC), each 32-bit half is atomic on its own, which is all
-// a mask of independent bits needs.
+// and taken by the shell.
+static_assert(__atomic_always_lock_free(8, 0));
 static void bitsor(u64 volatile *p, u64 bits)
 {
-    if constexpr (__atomic_always_lock_free(8, 0)) {
-        __atomic_fetch_or(p, bits, __ATOMIC_RELAXED);
-    } else {
-        u32 volatile *h = (u32 volatile *)p;
-        if ((u32)bits) __atomic_fetch_or(h+0, (u32)bits, __ATOMIC_RELAXED);
-        if (bits>>32) __atomic_fetch_or(h+1, (u32)(bits>>32), __ATOMIC_RELAXED);
-    }
+    __atomic_fetch_or(p, bits, __ATOMIC_RELAXED);
 }
 
 // A plain load first spares the common case a locked exchange, and a
 // bit set meanwhile waits for the next call.
 static u64 bitstake(u64 volatile *p)
 {
-    if constexpr (__atomic_always_lock_free(8, 0)) {
-        if (!__atomic_load_n(p, __ATOMIC_RELAXED)) return 0;
-        return __atomic_exchange_n(p, (u64)0, __ATOMIC_RELAXED);
-    } else {
-        u32 volatile *h = (u32 volatile *)p;
-        u64 r = 0;
-        for (i32 i = 0; i < 2; i++) {
-            if (__atomic_load_n(h+i, __ATOMIC_RELAXED)) {
-                r |= (u64)__atomic_exchange_n(h+i, 0u, __ATOMIC_RELAXED) << (32*i);
-            }
-        }
-        return r;
-    }
+    if (!__atomic_load_n(p, __ATOMIC_RELAXED)) return 0;
+    return __atomic_exchange_n(p, (u64)0, __ATOMIC_RELAXED);
 }
 
 // The library's own (libposix.cpp), named only in "if constexpr
@@ -627,6 +609,22 @@ static i32 plt_unlink(Os *os, Arena scratch, Str path)
     return unlink(cpath(&scratch, path)) ? coreerr(errno) : 0;
 }
 
+static i32 plt_mkdir(Os *os, Arena scratch, Str path, i32 mode)
+{
+    flushw(os);
+    return mkdir(cpath(&scratch, path), (mode_t)mode) ? coreerr(errno) : 0;
+}
+
+static i32 plt_utime(Os *os, Arena scratch, Str path, i64 mtime)
+{
+    flushw(os);
+    struct timespec ts[2] = {};
+    i64 nsec = (mtime%1000000000 + 1000000000) % 1000000000;
+    ts[0].tv_nsec = ts[1].tv_nsec = nsec;
+    ts[0].tv_sec  = ts[1].tv_sec  = (time_t)((mtime - nsec)/1000000000);
+    return utimensat(AT_FDCWD, cpath(&scratch, path), ts, 0) ? coreerr(errno) : 0;
+}
+
 static i32 plt_rename(Os *os, Arena scratch, Str from, Str to)
 {
     flushw(os);
@@ -812,7 +810,7 @@ static Stat plt_stat(Os *os, Arena scratch, Str path, b32 follow)
     flushw(os);
     struct stat s;
     char *p = cpath(&scratch, path);
-    if (follow ? stat(p, &s) : lstat(p, &s)) {
+    if ((follow&1) ? stat(p, &s) : lstat(p, &s)) {
         Stat r = {};
         r.err = coreerr(errno);
         return r;
@@ -1018,6 +1016,11 @@ static Tty plt_tty(Os *os, Handle in, Handle out, i32 how)
 static b32 plt_isatty(Os *, Handle h)
 {
     return isatty((i32)h);
+}
+
+static Str plt_casename(Os *, Arena *, Str, Str)
+{
+    return {};  // only native Windows paths ask
 }
 
 static Dirent *plt_list(Os *os, Arena *a, Str dir, i32 *err)
@@ -2146,6 +2149,20 @@ static void plt_submit(Os *os, Io *io)
         io->done = 1;
         return;
     }
+    u8 kind = io->op==IO_READ && io->len ? fdkind(os, (i32)io->h) : FK_UNKNOWN;
+    if (kind==FK_FIFO || kind==FK_NFIFO) {
+        // read takes a pipe a byte at a time. While data is waiting, skip
+        // the poll: FIONREAD then read, as in tryio, and nothing between
+        // them in which another reader could empty the pipe
+        i32 avail = 0;
+        if (!ioctl((i32)io->h, FIONREAD, &avail) && avail>0) {
+            iz n     = plt_read(os, io->h, io->buf, io->len<avail ? io->len : avail);
+            io->done = 1;
+            io->n    = n<0 ? 0 : n;
+            io->err  = n<0 ? coreerr(errno) : 0;
+            return;
+        }
+    }
     if (tryio(io, isproc(io) ? 1 : pollnow(io, 0))) {
         io->done = 1;
         return;
@@ -2395,6 +2412,9 @@ static constexpr OsVtable pltvtable = {
     .ready      = plt_ready,
     .monotime   = plt_monotime,
     .access     = plt_access,
+    .mkdir      = plt_mkdir,
+    .utime      = plt_utime,
+    .casename   = plt_casename,
 };
 
 
@@ -2436,16 +2456,10 @@ static Str machtype(Arena *a)
     Str cpu = "aarch64";
     #elif __x86_64__
     Str cpu = "x86_64";
-    #elif __i386__
-    Str cpu = "i686";
-    #elif __arm__
-    Str cpu = "arm";
     #elif __powerpc64__ && __LITTLE_ENDIAN__
     Str cpu = "powerpc64le";
     #elif __powerpc64__
     Str cpu = "powerpc64";
-    #elif __powerpc__
-    Str cpu = "powerpc";
     #elif __riscv && __riscv_xlen==64
     Str cpu = "riscv64";
     #else

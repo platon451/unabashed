@@ -114,15 +114,7 @@ struct Lib {
 static void *tebfiber()
 {
     void *f = 0;
-    #if defined(__x86_64__)
     __asm volatile ("mov %%gs:0x20, %0" : "=r"(f));
-    #elif defined(__i386__)
-    __asm volatile ("mov %%fs:0x10, %0" : "=r"(f));
-    #elif defined(__aarch64__)
-    byte *teb = 0;
-    __asm volatile ("mov %0, x18" : "=r"(teb));
-    __builtin_memcpy(&f, teb+0x20, sizeof(f));
-    #endif
     return f;
 }
 
@@ -543,7 +535,7 @@ static Stat libstat(Os *os, Arena scratch, Str path, b32 follow)
     follow &= ~ST_OWN;
     follow &= ~W_MASK;
     if (!own) {
-        i32 err = askwin(os, scratch, UB_STAT, follow ? 0 : UB_NOFOLLOW, path, why);
+        i32 err = askwin(os, scratch, UB_STAT, (follow&1) ? 0 : UB_NOFOLLOW, path, why);
         if (err) {
             Stat s = {};
             s.err = err;
@@ -559,6 +551,12 @@ static Dirent *liblist(Os *os, Arena *a, Str dir, i32 *err)
     i32 why = markof(*err);
     *err = askwin(os, *a, UB_LIST, UB_READ, dir, why);
     return *err ? 0 : plt_list(os, a, dir, err);
+}
+
+// The host is asked of listings (liblist), so cd lists there
+static Str libcasename(Os *, Arena *, Str, Str)
+{
+    return {};
 }
 
 static i32 libclose(Os *os, Handle h)
@@ -909,6 +907,7 @@ static constexpr OsVtable libtable(OsVtable t)
     t.rename     = librename;
     t.stat       = libstat;
     t.list       = liblist;
+    t.casename   = libcasename;
     t.close      = libclose;
     t.dup        = libdup;
     t.tty        = libtty;
@@ -1416,7 +1415,7 @@ static i32 setup(Lib *l, ub_cmd const *cmd)
     rl[RL_NOFILE] = {l->maxfds, l->maxfds, 0};
     l->entryign   = cmd->sigign & ~((u64)1<<8 | (u64)1<<18);  // not KILL, STOP
 
-    if (!tryarena(l, &os->perm, (iz)1 << (sizeof(void *)==8 ? 24 : 22)) ||
+    if (!tryarena(l, &os->perm, (iz)1 << 24) ||
         !tryarena(l, &l->arena, l->cfg.reserve)) {
         return -E_NOMEM;
     }
@@ -1491,17 +1490,16 @@ static Lib *libnew(ub_config const *c)
     Lib *l = (Lib *)VirtualAlloc(0, size, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE);
     if (!l) return 0;
     if (c) l->cfg = *c;
-    b32 wide = sizeof(void *) == 8;
     if (!l->cfg.spawnlock) l->cfg.spawnlock = defaultlock;
-    if (l->cfg.reserve <= 0) l->cfg.reserve = (iz)1 << (wide ? 34 : 26);
-    if (l->cfg.stack <= 0) l->cfg.stack = (iz)1 << (wide ? 24 : 23);
+    if (l->cfg.reserve <= 0) l->cfg.reserve = (iz)1 << 34;
+    if (l->cfg.stack <= 0) l->cfg.stack = (iz)1 << 24;
     l->cfg.stack = (l->cfg.stack + 0xffff) & -(iz)0x10000;
     l->memlimit = l->cfg.memlimit;
     if (!l->memlimit) {
         MemStatus m = {};
         m.len = sizeof(m);
         u64 quarter = GlobalMemoryStatusEx(&m) ? m.totalphys/4 : 0;  // in 64 bits
-        u64 max     = wide ? (u64)1<<30 : (u64)1<<28;
+        u64 max     = (u64)1<<30;
         l->memlimit = (iz)(quarter && quarter<max ? quarter : max);
     } else if (l->memlimit < 0) {
         l->memlimit = -1;

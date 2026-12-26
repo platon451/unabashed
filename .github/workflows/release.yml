@@ -1,8 +1,13 @@
 # On a vX.Y.Z tag, publish a GitHub release of that tag with its source
-# tarball, unabashed-X.Y.Z.tar.gz, attached. The tarball is the committed
-# tree (git archive), so it includes the man page, unabashed.1. The tag
-# must match the VERSION macro in src/version.cpp, and the release notes
-# are the annotated tag's message.
+# tarball, unabashed-X.Y.Z.tar.gz, and the x64 Windows shell, bash.exe,
+# attached. The tarball is the committed tree (git archive), so it includes
+# the man page, unabashed.1. The tag must match the VERSION macro in
+# src/version.cpp, and the release notes are the annotated tag's message.
+#
+# The workflow can also be run manually on any branch to build and upload
+# its source tarball and bash.exe without publishing a release. Its version
+# comes from VERSION in src/version.cpp, and the tarball names the commit it
+# came from.
 
 name: release
 
@@ -10,12 +15,59 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  # As clang.yml tests it: clang for MinGW compiles (Visual Studio's, the
+  # newest on the image), w64devkit's GCC links. No other compiler may
+  # stand in: any failure here stops the release.
+  windows:
+    runs-on: windows-latest
+    env:
+      W64VERSION: 2.12.1
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0  # history and tags, for git describe
+
+      - name: Build bash.exe
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kit.7z.exe" "https://github.com/skeeto/w64devkit/releases/download/v$W64VERSION/w64devkit-x64-$W64VERSION.7z.exe"
+          7z x "$RUNNER_TEMP/kit.7z.exe" "-o$RUNNER_TEMP" -y >/dev/null
+          vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -prerelease -products '*' -property installationPath)
+          clang="$(cygpath -u "$vs")/VC/Tools/Llvm/x64/bin/clang.exe"
+          "$clang" --version | head -n 1
+          build=$(cygpath -m "$RUNNER_TEMP")/build
+          mkdir -p "$build"
+          cmake "-DSRC=$(cygpath -m "$PWD")" "-DOUT=$build/unabashed_describe.h" -P cmake/describe.cmake
+          cat "$build/unabashed_describe.h"
+          "$clang" --driver-mode=g++ --target=x86_64-w64-windows-gnu -std=c++20 \
+              -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-builtin-wcslen \
+              -O2 "-I$build" -c -o "$build/shell.o" main_win32.cpp
+          export PATH="$(cygpath -u "$RUNNER_TEMP")/w64devkit/bin:$PATH"
+          gcc -nostartfiles -s -o bash.exe "$build/shell.o"
+          objdump -p bash.exe | grep 'DLL Name' | tee "$build/dlls.txt"
+          ! grep -vi 'kernel32' "$build/dlls.txt"
+          ls -l bash.exe
+          ./bash.exe --version | head -n 2
+          # It names the commit it was built from
+          describe=$(git describe --always)
+          ./bash.exe --version | grep -F "${describe#v}"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: bash-exe
+          path: bash.exe
+          compression-level: 0
+
   release:
+    needs: windows
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -24,22 +76,32 @@ jobs:
 
       - name: Build source tarball
         run: |
-          # checkout leaves the tag lightweight; fetch the annotated tag
-          # for %(describe), which skips lightweight tags, and the notes.
-          git fetch --force origin "+$GITHUB_REF:$GITHUB_REF"
-          version=${GITHUB_REF_NAME#v}
           macro=$(sed -n 's/^#define VERSION "\(.*\)"$/\1/p' src/version.cpp)
-          if [ "$version" != "$macro" ]; then
-              echo "::error::tag $GITHUB_REF_NAME does not match VERSION \"$macro\""
-              exit 1
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+              # checkout leaves the tag lightweight; fetch the annotated tag
+              # for %(describe), which skips lightweight tags, and the notes.
+              git fetch --force origin "+$GITHUB_REF:$GITHUB_REF"
+              version=${GITHUB_REF_NAME#v}
+              if [ "$version" != "$macro" ]; then
+                  echo "::error::tag $GITHUB_REF_NAME does not match VERSION \"$macro\""
+                  exit 1
+              fi
+          else
+              version=$macro
           fi
           name=unabashed-$version
           git archive --prefix="$name/" -o "$name.tar.gz" "$GITHUB_SHA"
           tar -tzf "$name.tar.gz" "$name/unabashed.1" >/dev/null
-          # src/version.cpp is export-subst: --version must say the tag
-          if ! tar -xOzf "$name.tar.gz" "$name/src/version.cpp" |
-                  grep -qF "UNABASHED_DESCRIBE \"$GITHUB_REF_NAME\""; then
-              echo "::error::the tarball does not describe itself as $GITHUB_REF_NAME"
+          # src/version.cpp is export-subst: --version must name the source
+          archived=$(tar -xOzf "$name.tar.gz" "$name/src/version.cpp")
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+              if ! printf '%s\n' "$archived" |
+                      grep -qF "UNABASHED_DESCRIBE \"$GITHUB_REF_NAME\""; then
+                  echo "::error::the tarball does not describe itself as $GITHUB_REF_NAME"
+                  exit 1
+              fi
+          elif printf '%s\n' "$archived" | grep -qF '$Format:'; then
+              echo "::error::the tarball still contains unexpanded export-subst fields"
               exit 1
           fi
           echo "TARBALL=$name.tar.gz" >>"$GITHUB_ENV"
@@ -50,12 +112,18 @@ jobs:
           path: ${{ env.TARBALL }}
           compression-level: 0
 
+      - uses: actions/download-artifact@v5
+        with:
+          name: bash-exe
+          path: .
+
       - name: Create release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           # the annotated tag's message (sans subject and signature)
           git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME" >notes.md
-          gh release create "$GITHUB_REF_NAME" "$TARBALL" \
+          gh release create "$GITHUB_REF_NAME" "$TARBALL" bash.exe \
               --verify-tag --notes-file notes.md \
               --title "unabashed ${GITHUB_REF_NAME#v}"

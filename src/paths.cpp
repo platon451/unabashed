@@ -37,12 +37,12 @@ struct PathCtx {
     Slice<Mount> mounts;        // from initmounts
     Str          cygdrive;      // drive prefix ending in '/', null for "/"
     Str          cwd;           // native working directory (POSIX in PM_POSIX)
-    Str          drivecwd[26];  // per-drive directories (=X: variables)
     Str          temp;          // canonical %TEMP%, for usertemp mounts
     u32          drives;        // existing drives, bit 0 for A:, 0 if unknown
     i64          pid;           // our pid as /proc names it, for /dev/fd/N
     i64          bashpid;       // a subshell's BASHPID, also ours, or 0
     Str          windir;        // the Windows directory, for children
+    Str         *drivecwd;      // optional 26-entry per-drive directories (=X:)
 };
 
 enum : i32 {  // PathRes kinds
@@ -967,7 +967,7 @@ static PathRes virtualpath(PathCtx *ctx, Arena *a, Str p);
 // the working directory if on that drive, else the drive root.
 static Str drivecwd(PathCtx *ctx, Arena *a, u8 drive)
 {
-    Str d = ctx->drivecwd[upcase(drive) - 'A'];
+    Str d = ctx->drivecwd ? ctx->drivecwd[upcase(drive) - 'A'] : Str{};
     if (d.len) return d;
     if (hasdrive(ctx->cwd) && upcase(ctx->cwd[0])==upcase(drive)) return ctx->cwd;
     Str r = clone(a, Str("X:/"));
@@ -1439,9 +1439,11 @@ static Str msysarg(PathCtx *ctx, Arena *a, Str arg, Str excl)
 static Str envlookup(Slice<Str> env, Str name, b32 nocase)
 {
     for (iz i = 0; i < env.len; i++) {
-        Cut c = cut(env[i], '=');
-        if (c.ok && (nocase ? equalfold(c.head, name) : c.head==name)) {
-            return c.tail.data ? c.tail : Str("");
+        Str e = env[i];
+        if (e.len<=name.len || e[name.len]!='=') continue;
+        Str key = takehead(e, name.len);
+        if (nocase ? equalfold(key, name) : key==name) {
+            return cuthead(e, name.len+1);
         }
     }
     return {};
@@ -1472,11 +1474,14 @@ static b32 envless(Str *a, Str *b)
 // bash lists them
 static b32 exportless(Str *a, Str *b)
 {
-    Cut x = cut(*a, '=');
-    Cut y = cut(*b, '=');
-    Str p = {a->data, x.head.len + x.ok};
-    Str q = {b->data, y.head.len + y.ok};
-    return compare(p, q) < 0;
+    // Most names differ early. Stop at the first difference or shared
+    // '=' rather than finding the end of both names on every comparison.
+    Str x = *a, y = *b;
+    for (iz i = 0; i<x.len && i<y.len; i++) {
+        if (x[i]!=y[i]) return x[i]<y[i];
+        if (x[i]=='=') return 0;
+    }
+    return x.len < y.len;
 }
 
 // The environment block for a native child of an msys shell, from its

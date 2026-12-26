@@ -1,6 +1,5 @@
 // argv: show how a native program receives its command line
 // $ g++ -std=c++20 -municode -O2 -s -o argv.exe argv.cpp
-// $ i686-w64-mingw32-g++ -std=c++20 -municode -O2 -s -o argv32.exe argv.cpp
 //
 // Unlike the other tools this one keeps the normal CRT startup, so the
 // arguments are split by msvcrt.dll exactly as a typical native program
@@ -22,6 +21,8 @@
 // 0, or 1 if writing to standard output failed.
 //
 // This is free and unencumbered software released into the public domain.
+
+static_assert(sizeof(void *) == 8, "argv requires Windows x64");
 
 using u8   = unsigned char;
 using b32  = decltype(0);

@@ -1,29 +1,72 @@
-// Win32 platform layer: the executable, no CRT, no headers, runs on
-// Windows XP and later
+// Windows x64 executable, no CRT, no headers
 // $ g++ -std=c++20 -O2 -s -nostartfiles -static-libgcc
 //       -o unabashed.exe main_win32.cpp
-// The i686 build also takes -Wl,--large-address-aware (4 GiB on x64
-// Windows) and, for XP, subsystem version 5.01:
-// -Wl,--major-subsystem-version=5,--minor-subsystem-version=1
 // This is free and unencumbered software released into the public domain.
 #include "src/unabashed.cpp"
 #include "src/win32.cpp"
 
 // GCC emits calls to these even without a CRT. Defining them keeps
 // msvcrt.dll out of the imports.
-#if defined(__x86_64__) || defined(__i386__)
+// Short lengths use overlapping head and tail stores; rep movsb and rep
+// stosb pay a startup cost that dominates below a few dozen bytes. No
+// loops here: GCC could turn them back into calls to these functions.
 extern "C" void *memcpy(void *dst, void const *src, uz len)
 {
-    void *r = dst;
-    __asm volatile ("rep movsb" : "+D"(dst), "+S"(src), "+c"(len) : : "memory");
-    return r;
+    u8 *d = (u8 *)dst;
+    u8 const *s = (u8 const *)src;
+    if (len <= 32) {
+        if (len >= 16) {
+            u64 a[2], b[2];
+            __builtin_memcpy(a, s, 16);
+            __builtin_memcpy(b, s+len-16, 16);
+            __builtin_memcpy(d, a, 16);
+            __builtin_memcpy(d+len-16, b, 16);
+        } else if (len >= 8) {
+            u64 a, b;
+            __builtin_memcpy(&a, s, 8);
+            __builtin_memcpy(&b, s+len-8, 8);
+            __builtin_memcpy(d, &a, 8);
+            __builtin_memcpy(d+len-8, &b, 8);
+        } else if (len >= 4) {
+            u32 a, b;
+            __builtin_memcpy(&a, s, 4);
+            __builtin_memcpy(&b, s+len-4, 4);
+            __builtin_memcpy(d, &a, 4);
+            __builtin_memcpy(d+len-4, &b, 4);
+        } else if (len) {
+            u8 a = s[0], b = s[len>>1], c = s[len-1];
+            d[0] = a;
+            d[len>>1] = b;
+            d[len-1] = c;
+        }
+        return dst;
+    }
+    __asm volatile ("rep movsb" : "+D"(d), "+S"(s), "+c"(len) : : "memory");
+    return dst;
 }
 
 extern "C" void *memset(void *dst, i32 c, uz len)
 {
-    void *r = dst;
-    __asm volatile ("rep stosb" : "+D"(dst), "+c"(len) : "a"(c) : "memory");
-    return r;
+    u8 *d = (u8 *)dst;
+    if (len <= 32) {
+        u64 v = 0x0101010101010101ull * (u8)c;
+        if (len >= 16) {
+            u64 a[2] = {v, v};
+            __builtin_memcpy(d, a, 16);
+            __builtin_memcpy(d+len-16, a, 16);
+        } else if (len >= 8) {
+            __builtin_memcpy(d, &v, 8);
+            __builtin_memcpy(d+len-8, &v, 8);
+        } else if (len >= 4) {
+            __builtin_memcpy(d, &v, 4);
+            __builtin_memcpy(d+len-4, &v, 4);
+        } else if (len) {
+            d[0] = d[len>>1] = d[len-1] = (u8)c;
+        }
+        return dst;
+    }
+    __asm volatile ("rep stosb" : "+D"(d), "+c"(len) : "a"(c) : "memory");
+    return dst;
 }
 
 extern "C" void *memmove(void *dst, void const *src, uz len)
@@ -54,14 +97,25 @@ extern "C" i32 memcmp(void const *a, void const *b, uz len)
 {
     u8 *x = (u8 *)a;
     u8 *y = (u8 *)b;
-    for (uz i = 0; i < len; i++) {
+    uz  i = 0;
+    for (; len-i >= 8; i += 8) {
+        u64 p, q;
+        __builtin_memcpy(&p, x+i, 8);
+        __builtin_memcpy(&q, y+i, 8);
+        if (p != q) {
+            p = __builtin_bswap64(p);
+            q = __builtin_bswap64(q);
+            return p<q ? -1 : 1;
+        }
+    }
+    for (; i < len; i++) {
         if (x[i] != y[i]) {
             return x[i] - y[i];
         }
     }
     return 0;
 }
-#endif
+
 
 static Os *ctrlos;  // the one Os, for the console handler and os_oom
 
@@ -72,6 +126,25 @@ static Os *ctrlos;  // the one Os, for the console handler and os_oom
     Str msg = "bash: out of memory\n";
     writeall(GetStdHandle(STD_ERROR_HANDLE), msg.data, msg.len);
     ExitProcess(2);
+}
+
+// Windows can throttle processes started from the background (EcoQoS),
+// making long runs several times slower. Disable it for the shell. The
+// setting is not inherited by children. Windows 8 or later.
+static void unthrottle()
+{
+#ifndef NO_UNTHROTTLE  // for comparison: bench/throttle.py
+    using SetProcessInformationFn = b32 (__stdcall *)(uz, i32, void *, i32);
+    SetProcessInformationFn set = (SetProcessInformationFn)
+        dynamic(u"kernel32.dll", "SetProcessInformation");
+    // PROCESS_POWER_THROTTLING_STATE: version 1, disable execution speed
+    // throttling (PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
+    if (set) {
+        u32 state[3] = {1, 1, 0};
+        set(GetCurrentProcess(), 4 /* ProcessPowerThrottling */,
+            state, sizeof(state));
+    }
+#endif
 }
 
 static b32 __stdcall onctrl(u32 type)
@@ -90,23 +163,12 @@ static OsVtable const *osvtable(Os *)
 static b32 ctrlcignored()
 {
     byte *peb = 0;
-    #if defined(__x86_64__)
     __asm volatile ("mov %%gs:0x60, %0" : "=r"(peb));
     byte *params = 0;
     __builtin_memcpy(&params, peb+0x20, sizeof(params));
     u32 flags = 0;
     __builtin_memcpy(&flags, params+0x18, 4);
     return flags & 1;
-    #elif defined(__i386__)
-    __asm volatile ("mov %%fs:0x30, %0" : "=r"(peb));
-    byte *params = 0;
-    __builtin_memcpy(&params, peb+0x10, sizeof(params));
-    u32 flags = 0;
-    __builtin_memcpy(&flags, params+0x14, 4);
-    return flags & 1;
-    #else
-    return 0;
-    #endif
 }
 
 // Runs the shell on its own fiber (see SHELLSTACK). A shell killed by
@@ -126,15 +188,14 @@ static void shellmain(Os *os, void *arg)
     ExitProcess(code);
 }
 
-extern "C" __attribute((force_align_arg_pointer))
-void mainCRTStartup()
+extern "C" void mainCRTStartup()
 {
     constinit static Os os = {};  // in .bss, no guard
     OsInfo info = {};
-    info.reserve = (iz)1 << (sizeof(void *)==8 ? 34 : 28);
+    info.reserve = (iz)1 << 34;
 
     dynamics(&os);
-    if (os.lateattach) setupjobs(&os);
+    unthrottle();
     os.perm     = newarena(&os, (iz)1<<24);
     os.wake     = CreateEventW(0, 0, 0, 0);
     os.donetail = &os.done;
@@ -157,7 +218,7 @@ void mainCRTStartup()
     }
 
     for (i32 cap = 260; cap <= 1<<15; cap *= 2) {
-        c16 *buf = alloc<c16>(&a, cap);
+        c16 *buf = allocraw<c16>(&a, cap);
         i32  len = GetModuleFileNameW(0, buf, cap);
         if (len>0 && len<cap) {
             Str s = fromwide(&a, buf, len);
@@ -189,7 +250,7 @@ void mainCRTStartup()
     xpio(&os, env.data, env.len);
 
     i32  cap = GetCurrentDirectoryW(0, 0);
-    c16 *cwd = alloc<c16>(&a, cap+1);
+    c16 *cwd = allocraw<c16>(&a, cap+1);
     i32  len = cap>0 ? GetCurrentDirectoryW(cap, cwd) : 0;
     if (len>0 && len<cap) {
         Str s = fromwide(&a, cwd, len);
@@ -214,21 +275,34 @@ void mainCRTStartup()
     // into every child even when redirected away. A value given twice
     // (stdout and stderr one pipe, as MSDN's sample passes them) is
     // duplicated for the second descriptor, which closes on its own.
-    uz given[3] = {};
+    uz  given[3] = {};
+    i32 gkind[3] = {};
     for (i32 i = 0; i < 3; i++) {
         uz h = GetStdHandle(-10 - i);
         h = h ? h : BADHANDLE;
         given[i] = h;
-        b32 seen = 0;
-        for (i32 j = 0; j < i; j++) seen |= h==given[j];
-        if (h!=BADHANDLE && seen) {
-            h = plt_dup(&os, h);
+        i32 seen = -1;
+        for (i32 j = 0; j < i; j++) if (h == given[j]) seen = j;
+        i32 kind = 0;
+        if (h!=BADHANDLE && seen>=0) {
+            h    = plt_dup(&os, h);
+            kind = gkind[seen];
         } else if (h != BADHANDLE) {
             SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
-            track(&os, h);
+            kind = classify(&os, h);
+            trackkind(&os, h, kind);
         }
+        gkind[i]         = kind;
         info.std[i]      = h;
-        info.stdflags[i] = h==BADHANDLE ? 0 : handleaccess(&os, h);
+        info.stdflags[i] = h==BADHANDLE ? 0 : handleaccesskind(&os, h, kind);
+    }
+    // Not in a background image: its parent shell did it at its start
+    if (!info.image.base) {
+        uz outs[2] = {BADHANDLE, BADHANDLE};
+        for (i32 i = 1; i < 3; i++) {
+            outs[i-1] = gkind[i]==K_CONOUT ? info.std[i] : BADHANDLE;
+        }
+        convt(outs, 2);
     }
     // Descriptors above 2 from a CRT parent (busybox, ourselves) in the
     // lpReserved2 blob, at this image's width: real handles of a known
@@ -248,17 +322,19 @@ void mainCRTStartup()
         }
         b32 seen = h==given[0] || h==given[1] || h==given[2];
         for (iz i = 0; i < in.len; i++) seen |= h == in[i].h;
+        i32 kind = -1;
         if (seen) {
             h = plt_dup(&os, h);
             if (h == BADHANDLE) continue;
         } else {
             SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
-            track(&os, h);
+            kind = classify(&os, h);
+            trackkind(&os, h, kind);
         }
         InheritFd e = {};
         e.fd    = fd;
         e.h     = h;
-        e.flags = handleaccess(&os, h);
+        e.flags = kind>=0 ? handleaccesskind(&os, h, kind) : handleaccess(&os, h);
         e.flags = e.flags ? e.flags : OF_READ|OF_WRITE;
         in = push(&a, in, e);
     }

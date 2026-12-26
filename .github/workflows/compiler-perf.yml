@@ -18,11 +18,19 @@ on:
       bench:
         description: BENCH entries for bench/run (kept small on purpose)
         type: string
-        default: b1 b5 b6 b11
+        default: b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16 b17 b18 p1 p2 p3 p4 p5 p6
       rounds:
         description: Rounds, alternating binary order
         type: string
         default: '3'
+      gcc_flags:
+        description: Optimization flags for gcc
+        type: string
+        default: '-O2'
+      clang_flags:
+        description: Optimization flags for clang++
+        type: string
+        default: '-O2'
 
 permissions:
   contents: read
@@ -84,10 +92,19 @@ jobs:
 
       - name: Build with GCC and clang
         shell: bash
+        env:
+          GCC_FLAGS: ${{ inputs.gcc_flags }}
+          CLANG_FLAGS: ${{ inputs.clang_flags }}
         run: |
           set -euo pipefail
           export PATH="$(cygpath -u "$W64"):$(cygpath -u "$LLVM_BIN"):$PATH"
           root=$(cygpath -m "$GITHUB_WORKSPACE")
+          # what b14 and b15 need
+          git clone --depth 1 https://github.com/scop/bash-completion \
+            "$(cygpath -u "$RUNNER_TEMP")/bash-completion"
+          mkdir "$(cygpath -u "$RUNNER_TEMP")/argv"
+          g++ -std=c++20 -municode -O2 -s \
+            -o "$(cygpath -u "$RUNNER_TEMP")/argv/argv.exe" tools/argv.cpp
           mkdir results
           {
             echo "commit:   $(git rev-parse --short HEAD)"
@@ -96,14 +113,29 @@ jobs:
             echo "cpu:      ${PROCESSOR_IDENTIFIER-} x ${NUMBER_OF_PROCESSORS-}"
           } >results/info.txt
           cat results/info.txt
-          gcc -nostartfiles -fno-exceptions -O2 \
+          gcc -nostartfiles -fno-exceptions $GCC_FLAGS \
             -o "$root/gcc.exe" main_win32.cpp
           # Same flags with clang's MinGW target. First attempt: linking
           # uses w64devkit's sysroot and its ld; if this step fails, the
           # log shows which library or option is missing.
           sysroot=$(cygpath -m "$MINGW_SYSROOT")
+          # The core needs no C++ runtime, and GCC's -nostartfiles link
+          # adds none, so clang must not add it: -nostdlib++. -lgcc still
+          # comes from GCC's library directory, which clang does not search.
+          libgcc_dir=$(cygpath -m "$(dirname "$(gcc -print-libgcc-file-name)")")
+          # clang's MinGW driver asks for -lgcc_s whatever -unwindlib says.
+          # The core uses no unwinder, so an empty stand-in satisfies it.
+          stub=$(cygpath -u "$RUNNER_TEMP")/clang-stub
+          mkdir -p "$stub"
+          echo 'int ub_stub_gcc_s;' | gcc -x c -c - -o "$stub/stub.o"
+          ar rcs "$stub/libgcc_s.a" "$stub/stub.o"
+          stub_dir=$(cygpath -m "$stub")
+          # -std=c++20: clang's default is older than GCC 16's, which
+          # defaults to C++20 (the code uses constinit).
           clang++ --target=x86_64-w64-windows-gnu --sysroot="$sysroot" \
-            -nostartfiles -fno-exceptions -O2 \
+            -std=c++20 -nostartfiles -nostdlib++ \
+            -fno-exceptions $CLANG_FLAGS -L"$stub_dir" -L"$libgcc_dir" \
+            -L"$sysroot/lib" \
             -o "$root/clang.exe" main_win32.cpp 2>&1 | tee results/clang-build.txt
           ls -l "$root/gcc.exe" "$root/clang.exe"
 
@@ -120,10 +152,19 @@ jobs:
           fi
           export PATH="$(cygpath -u "$W64"):$PATH"
           root=$(cygpath -m "$GITHUB_WORKSPACE")
-          # The runner's bench/run takes two shells; the labels in its
-          # output are the binary paths, so gcc is listed first.
-          BENCH="$BENCH" ROUNDS="$ROUNDS" sh bench/run \
-            "$root/gcc.exe" "$root/clang.exe" 2>&1 | tee results/bench-run.txt
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          export BASH_COMPLETION="$(cygpath -m "$temp/bash-completion")/bash_completion"
+          export BENCH_ARGV="$temp/argv"
+          # bench/run makes one pass per call, so loop over rounds here and
+          # alternate the order, as perf.yml does.
+          : > results/bench-run.txt
+          for ((r = 1; r <= ROUNDS; r++)); do
+            if ((r % 2)); then first=gcc.exe; second=clang.exe
+            else first=clang.exe; second=gcc.exe; fi
+            echo "== round $r ==" | tee -a results/bench-run.txt
+            BENCH="$BENCH" sh bench/run "$root/$first" "$root/$second" 2>&1 \
+              | tee -a results/bench-run.txt
+          done
           if grep -qi 'mismatch' results/bench-run.txt; then
             echo "output checksum mismatch between compilers" >&2
             exit 1

@@ -1,10 +1,10 @@
-== stdout 585
+== stdout 581
 cmdline = <@WORK@\bin\argv.exe>
 argv[0] = <@WORK@\bin\argv.exe>
 cmdline = <@WORK@\bin\argv.exe>
 argv[0] = <@WORK@\bin\argv.exe>
-cmdline = <@WORK@\bin\argv32.exe x>
-argv[0] = <@WORK@\bin\argv32.exe>
+cmdline = <@WORK@\bin\argv.exe x>
+argv[0] = <@WORK@\bin\argv.exe>
 argv[1] = <x>
 cmdline = <@WORK@\bin\argv.exe y>
 argv[0] = <@WORK@\bin\argv.exe>
@@ -23,13 +23,13 @@ status 127
 
 == stderr 0
 
-== merged 585
+== merged 581
 cmdline = <@WORK@\bin\argv.exe>
 argv[0] = <@WORK@\bin\argv.exe>
 cmdline = <@WORK@\bin\argv.exe>
 argv[0] = <@WORK@\bin\argv.exe>
-cmdline = <@WORK@\bin\argv32.exe x>
-argv[0] = <@WORK@\bin\argv32.exe>
+cmdline = <@WORK@\bin\argv.exe x>
+argv[0] = <@WORK@\bin\argv.exe>
 argv[1] = <x>
 cmdline = <@WORK@\bin\argv.exe y>
 argv[0] = <@WORK@\bin\argv.exe>

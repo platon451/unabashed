@@ -1,0 +1,87 @@
+# On a vX.Y.Z tag, publish a GitLab release of that tag with its source
+# tarball, unabashed-X.Y.Z.tar.gz, and the x64 Windows shell, bash.exe,
+# attached. The tarball is the committed tree (git archive), so it includes
+# the man page, unabashed.1. The tag must match the VERSION macro in
+# src/version.cpp, and the release notes are the annotated tag's message.
+#
+# The pipeline can also be run manually on any branch to build and upload
+# its source tarball and bash.exe as job artifacts without publishing a
+# release. Its version comes from VERSION in src/version.cpp, and the
+# tarball names the commit it came from.
+
+image: debian:13-slim
+
+stages:
+  - release
+
+release:
+  stage: release
+  variables:
+    GIT_DEPTH: "0"  # history and tags, for git archive's %(describe)
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
+    - if: '$CI_COMMIT_BRANCH'
+      when: manual
+  before_script:
+    # The -posix package provides the unversioned x86_64-w64-mingw32-*
+    # alternatives without also installing the win32 variant.
+    - apt-get update
+    - apt-get install -y --no-install-recommends git ca-certificates curl
+      g++-mingw-w64-x86-64-posix cmake ninja-build
+  script:
+    - |
+      set -eu
+      macro=$(sed -n 's/^#define VERSION "\(.*\)"$/\1/p' src/version.cpp)
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+          # fetch the annotated tag for %(describe), which skips lightweight
+          # tags, and for the release notes.
+          git fetch --force origin "+refs/tags/$CI_COMMIT_TAG:refs/tags/$CI_COMMIT_TAG"
+          version=${CI_COMMIT_TAG#v}
+          if [ "$version" != "$macro" ]; then
+              echo "tag $CI_COMMIT_TAG does not match VERSION \"$macro\"" >&2
+              exit 1
+          fi
+      else
+          version=$macro
+      fi
+      name=unabashed-$version
+      git archive --prefix="$name/" -o "$name.tar.gz" "$CI_COMMIT_SHA"
+      tar -tzf "$name.tar.gz" "$name/unabashed.1" >/dev/null
+      # src/version.cpp is export-subst: --version must name the source
+      archived=$(tar -xOzf "$name.tar.gz" "$name/src/version.cpp")
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+          if ! printf '%s\n' "$archived" |
+                  grep -qF "UNABASHED_DESCRIBE \"$CI_COMMIT_TAG\""; then
+              echo "the tarball does not describe itself as $CI_COMMIT_TAG" >&2
+              exit 1
+          fi
+      elif printf '%s\n' "$archived" | grep -qF '$Format:'; then
+          echo "the tarball still contains unexpanded export-subst fields" >&2
+          exit 1
+      fi
+      cmake -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw64.cmake
+      cmake --build build --target unabashed
+      test -f build/unabashed.exe
+      cp build/unabashed.exe bash.exe
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+          curl -fsSL -o /usr/local/bin/release-cli \
+              https://gitlab.com/gitlab-org/release-cli/-/releases/v0.18.0/downloads/bin/release-cli-linux-amd64
+          chmod +x /usr/local/bin/release-cli
+          # the annotated tag's message (sans subject and signature)
+          notes=$(git tag -l --format='%(contents:body)' "$CI_COMMIT_TAG")
+          [ -n "$notes" ] || notes="Release $CI_COMMIT_TAG"
+          tarball_asset=$(printf '{"name":"%s","url":"%s/-/jobs/%s/artifacts/raw/%s"}' \
+              "$name.tar.gz" "$CI_PROJECT_URL" "$CI_JOB_ID" "$name.tar.gz")
+          binary_asset=$(printf '{"name":"bash.exe","url":"%s/-/jobs/%s/artifacts/raw/bash.exe"}' \
+              "$CI_PROJECT_URL" "$CI_JOB_ID")
+          release-cli create --name "unabashed $version" \
+              --tag-name "$CI_COMMIT_TAG" \
+              --description "$notes" \
+              --assets-link "$tarball_asset" \
+              --assets-link "$binary_asset"
+      fi
+  artifacts:
+    paths:
+      - unabashed-*.tar.gz
+      - bash.exe
+    expire_in: never

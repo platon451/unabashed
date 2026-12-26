@@ -6,8 +6,8 @@
 // ub_system, and through the child hook confirms that no program it
 // starts is this image. Exits 0 when all is well.
 //
-// $ i686-w64-mingw32-gcc -O2 -nostartfiles -nostdlib -o ubtiny.exe
-//       tools/ubtiny.c libunabashed32.obj -lkernel32 -lgcc
+// $ gcc -O2 -nostartfiles -nostdlib -o ubtiny.exe
+//       tools/ubtiny.c libunabashed_win32.o -lkernel32 -lgcc
 // This is free and unencumbered software released into the public domain.
 #include <stddef.h>
 #include <stdint.h>
@@ -147,7 +147,6 @@ static char const script[] =
     "case $BASH in *[Uu][Bb][Tt][Ii][Nn][Yy].[Ee][Xx][Ee]) exit 3 ;; esac\n"
     "exit 0\n";
 
-__attribute((force_align_arg_pointer))
 void mainCRTStartup(void)
 {
     uint16_t path[260];

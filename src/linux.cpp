@@ -317,7 +317,7 @@ static Io *fifoends(Os *, b32 *any)
 // MACHTYPE's os, by C library, and its vendor (machtype)
 static Str machos(Str *vendor, b32 *release)
 {
-    #if __x86_64__ || __i386__
+    #if __x86_64__
     *vendor = "pc";
     #endif
     *release = 0;

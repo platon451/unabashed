@@ -32,6 +32,7 @@ static Arena newarena(Os *os, iz reserve, b32 maybe = 0)
     m->os     = os;
     m->commit = base + head;
     m->limit  = base + reserve;
+    m->overflow = 0;
     Arena a = {};
     a.beg = base + sizeof(Mem);
     a.end = m->commit;
@@ -194,6 +195,7 @@ static i32 selftest(Os *os, Arena *perm, Output *out)
 #include "expand.cpp"
 #include "glob.cpp"
 #include "spawn.cpp"
+#include "applets.cpp"
 #include "exec.cpp"
 #include "proc.cpp"
 #include "builtins.cpp"
@@ -368,7 +370,7 @@ static void varchanged(Shell *sh, Str name)
         }
     } else if (name == "IGNOREEOF") {
         Value *v = lookup(sh, name);  // set or not, as bash's var_isset
-        sh->opt[O_IGNOREEOF] = v && (v->str.data || v->arr);
+        sh->opt[O_IGNOREEOF] = v && (v->str.data || v->hasnum || v->arr);
     } else if (name == "PIPESTATUS") {
         sh->pstatdirty = 1;
     } else if (name == "HOSTFILE") {
@@ -388,7 +390,7 @@ static void varchanged(Shell *sh, Str name)
         if (!sh->ingetopts) sh->optchar = 1;
     } else if (name == "POSIXLY_CORRECT") {
         Value *v = lookup(sh, name);
-        b32 on = v && (v->str.data || v->arr);  // as bash's var_isset
+        b32 on = v && (v->str.data || v->hasnum || v->arr);  // as bash's var_isset
         if (on && (v->attrs&V_TEMP) && !sh->posixsaved) {
             // as bash, one level of saving for POSIXLY_CORRECT=y cmd
             for (i32 i = 0; i < countof(posixshopts); i++) {
@@ -421,14 +423,23 @@ static void dynamic(Shell *sh, Str name, i32 dyn, u32 attrs = 0)
     Value *v = setattrs(sh, name, attrs & ~(V_ARRAY|V_ASSOC), 0);
     v->dyn    = dyn;
     v->attrs |= attrs;
-    if (had && dyn==DYN_SECONDS && v->str.data) {
+    if (had && dyn==DYN_SECONDS && (v->str.data || v->hasnum)) {
         i64 n = 0;
-        if (!parsei64(trim(v->str), &n)) n = 0;
+        if (v->hasnum && !v->str.data) {
+            n = v->num;
+            v->str    = sclonei64(sh->store, v->num);
+            v->hasnum = 0;
+            v->num    = 0;
+        } else if (!parsei64(trim(v->str), &n)) {
+            n = 0;
+        }
         v->base = n;
         setdyncell(sh, dyn, v->str);
     } else if (had && dyncellular(dyn)) {
         sfreestr(sh->store, v->str);
-        v->str = {};
+        v->str    = {};
+        v->hasnum = 0;
+        v->num    = 0;
     }
     sh->dynexported |= had && dyncellular(dyn) && (v->attrs & V_EXPORT);
 }
@@ -790,18 +801,20 @@ static void pathsetup(Shell *sh, OsInfo *info, Arena *perm, Arena scratch)
 // Import one Windows environment variable in msys mode, as the MSYS2
 // runtime does before bash starts (environ.cc): its names in uppercase
 // (renv_arr), the path variables in POSIX form. False to drop it.
-static b32 importmsys(Shell *sh, Arena *a, Str *name, Str *value)
+static b32 importmsys(PathCtx *c, Arena *a, Str *name, Str *value)
 {
     static Str upper[] = {
         "COMMONPROGRAMFILES", "COMSPEC", "PATH", "PROGRAMFILES",
         "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP", "WINDIR", "MSYSTEM",
     };
     for (iz i = 0; i < countof(upper); i++) {
-        if (equalfold(*name, upper[i])) *name = upper[i];
+        if (equalfold(*name, upper[i])) {
+            *name = upper[i];
+            break;
+        }
     }
     if (*name=="TERM" && *value=="msys") return 0;
-    PathCtx c = pathctx(sh, a, {});
-    *value = envtoposix(&c, a, *name, *value);
+    *value = envtoposix(c, a, *name, *value);
     return 1;
 }
 
@@ -847,8 +860,7 @@ static b32 importnative(Shell *sh, OsInfo *info, Arena scratch)
         for (iz k = 0; k < name.len; k++) name[k] = upcase(name[k]);
         Str value = c.tail;
         if (name!="COMSPEC" && name!="SYSTEMROOT") value = slashify(&scratch, value, '/');
-        setvar(sh, scratch, name, value, SV_FORCE|importhook(name));
-        setattrs(sh, name, V_EXPORT, 0);
+        setvar(sh, scratch, name, value, SV_FORCE|SV_EXPORT|importhook(name));
     }
     return 1;
 }
@@ -867,17 +879,14 @@ static void initwinvars(Shell *sh, Arena scratch)
         PathCtx c = pathctx(sh, a, {});
         Str     h = msys ? envtoposix(&c, a, "HOME", prof.value)
                          : slashify(a, prof.value, '/');
-        setvar(sh, scratch, "HOME", h);
-        if (msys) setattrs(sh, "HOME", V_EXPORT, 0);
+        setvar(sh, scratch, "HOME", h, msys ? SV_EXPORT : 0);
     }
     if (msys) {
         if (!getplain(sh, a, "TERM").set) {
-            setvar(sh, scratch, "TERM", "xterm-256color");
-            setattrs(sh, "TERM", V_EXPORT, 0);
+            setvar(sh, scratch, "TERM", "xterm-256color", SV_EXPORT);
         }
         if (!getplain(sh, a, "PATH").set) {
-            setvar(sh, scratch, "PATH", "/usr/bin");
-            setattrs(sh, "PATH", V_EXPORT, 0);
+            setvar(sh, scratch, "PATH", "/usr/bin", SV_EXPORT);
         }
         return;
     }
@@ -892,8 +901,7 @@ static void initwinvars(Shell *sh, Arena scratch)
     // exported unless inherited, tells its programs that a shell already
     // expanded their arguments, and that they are in its environment
     if (!getplain(sh, a, "BB_GLOBBING").set) {
-        setvar(sh, scratch, "BB_GLOBBING", "0");
-        setattrs(sh, "BB_GLOBBING", V_EXPORT, 0);
+        setvar(sh, scratch, "BB_GLOBBING", "0", SV_EXPORT);
     }
     if (!getplain(sh, a, "PATH").set) {
         Str dir = takehead(sh->exe, sh->exe.len-lastpart(sh->exe).len);
@@ -909,6 +917,7 @@ static void initvars(Shell *sh, OsInfo *info, Arena scratch)
     // The environment: exported variables
     b32 msys = sh->pathmode == PM_MSYS;
     b32 done = sh->pathmode==PM_NATIVE && importnative(sh, info, scratch);
+    PathCtx paths = msys ? pathctx(sh, &scratch, {}) : PathCtx{};
     for (iz i = 0; !done && i < info->nenv; i++) {
         Cut c = cut(info->env[i], '=');
         if (c.ok && startswith(c.head, "BASH_FUNC_") && endswith(c.head, "%%")) {
@@ -921,9 +930,8 @@ static void initvars(Shell *sh, OsInfo *info, Arena scratch)
             continue;
         }
         if (!c.ok) continue;
-        if (msys && !importmsys(sh, &scratch, &c.head, &c.tail)) continue;
-        setvar(sh, scratch, c.head, c.tail, SV_FORCE|importhook(c.head));
-        setattrs(sh, c.head, V_EXPORT, 0);
+        if (msys && !importmsys(&paths, &scratch, &c.head, &c.tail)) continue;
+        setvar(sh, scratch, c.head, c.tail, SV_FORCE|SV_EXPORT|importhook(c.head));
     }
     Arena *a = &scratch;
     Got g;
@@ -932,7 +940,7 @@ static void initvars(Shell *sh, OsInfo *info, Arena scratch)
     // or else the oracle's, msys as Git Bash's, native as a MinGW
     // build's. HOSTTYPE and OSTYPE are the triple's cpu and os, as bash
     // takes them from its configure triple.
-    Str host = sizeof(void *)==4 ? Str("i686") : Str("x86_64");
+    Str host = "x86_64";
     Str mach = info->machtype.len ? info->machtype : Str("x86_64-pc-linux-gnu");
     sh->mach = sclone(sh->store, mach);  // for reinitvars
     Str bash = info->args && info->nargs ? Str("/usr/local/bin/bash") : Str("bash");
@@ -1026,10 +1034,11 @@ static void initvars(Shell *sh, OsInfo *info, Arena scratch)
                 pwd = toposix(&c, a, cwd);
             }
         }
-        if (g.set && isabsolute(sh, g.value) && sh->pathmode!=PM_NATIVE) {
+        if (g.set && g.value!=pwd && isabsolute(sh, g.value) && sh->pathmode!=PM_NATIVE) {
             Str  abs = absolute(sh, a, g.value);  // as for the numbers
             Stat x   = os_stat(sh->os, scratch, abs, 1|ST_OWN);
-            Stat y = os_stat(sh->os, scratch, cwd, 1|ST_OWN);
+            // Different spellings often resolve to the very same path.
+            Stat y = abs==cwd ? x : os_stat(sh->os, scratch, cwd, 1|ST_OWN);
             if (!x.err && !y.err && x.ino==y.ino && x.dev==y.dev) {
                 pwd = clone(a, g.value);  // setvar frees PWD's old buffer
             }
@@ -1301,8 +1310,10 @@ static void promptcommand(Shell *sh)
     AList cmds   = {};
     if (v->attrs & V_ARRAY) {
         cmds = alist(&a, v->arr, 0);
-    } else if (v->str.len) {
-        cmds.vals = &v->str;
+    } else if (v->str.len || v->hasnum) {
+        Str *one = alloc<Str>(&a);
+        *one = valstr(&a, v);
+        cmds.vals = one;
         cmds.n    = 1;
     }
     Str *copies = alloc<Str>(&a, cmds.n);  // the commands may change it

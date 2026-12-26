@@ -1,6 +1,5 @@
-== stdout 201
+== stdout 173
 argv is @WORK@/bin/argv
-argv32 is @WORK@/bin/argv32
 @WORK@/bin/argv
 @WORK@/bin/argv.exe
 cc is @W64@/bin/cc
@@ -14,9 +13,8 @@ status 1
 test.sh: line 10: hash: argv: not found
 test.sh: line 11: type: nosuchprogram: not found
 
-== merged 290
+== merged 262
 argv is @WORK@/bin/argv
-argv32 is @WORK@/bin/argv32
 @WORK@/bin/argv
 @WORK@/bin/argv.exe
 cc is @W64@/bin/cc

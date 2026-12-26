@@ -184,7 +184,7 @@ static TestResult testunary(TestEnv *env, Arena *a, Str op, Str arg)
     }
 
     b32  follow = op[1]!='h' && op[1]!='L';
-    Stat st     = teststat(env, arg, follow);
+    Stat st     = teststat(env, arg, follow|ST_NOEXEC);
     if (st.err) {
         return testbool(0);
     }
@@ -232,8 +232,9 @@ static TestResult testbinary(TestEnv *env, Arena *a, Str op, Str lhs, Str rhs)
     if (testfileop(op)) {
         // A missing file is older than any existing one, and -ef is
         // false unless both exist.
-        Stat sl = teststat(env, lhs, 1);
-        Stat sr = teststat(env, rhs, 1);
+        i32 flags = op=="-ef" ? 1 : 1|ST_NOEXEC;
+        Stat sl = teststat(env, lhs, flags);
+        Stat sr = teststat(env, rhs, flags);
         b32  el = !sl.err;
         b32  er = !sr.err;
         if (op == "-ef") {

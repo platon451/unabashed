@@ -105,7 +105,7 @@ W32(i32,  WaitForSingleObject(uz, i32));
 W32(b32,  WriteConsoleInputW(uz, KeyEvent *, i32, i32 *));
 W32(b32,  WriteFile(uz, void const *, i32, i32 *, void *));
 
-#if defined(__x86_64__) || defined(__i386__)
+static_assert(sizeof(uz) == 8, "conrun requires Windows x64");
 extern "C" void *memcpy(void *dst, void const *src, uz len)
 {
     void *r = dst;
@@ -119,7 +119,6 @@ extern "C" void *memset(void *dst, i32 c, uz len)
     __asm volatile ("rep stosb" : "+D"(dst), "+c"(len) : "a"(c) : "memory");
     return r;
 }
-#endif
 
 [[noreturn]] static void fail(char const *msg)
 {
@@ -338,8 +337,7 @@ static void type(uz conin, c16 *text)
     ExitProcess((u32)status);
 }
 
-extern "C" __attribute((force_align_arg_pointer))
-void mainCRTStartup()
+extern "C" void mainCRTStartup()
 {
     c16 *cmd = GetCommandLineW();
     iz   i   = skipprogname(cmd);

@@ -2,7 +2,7 @@
 # How argv[0] and the program path reach a native child, by each name
 argv
 argv.exe
-argv32 x
+command argv x
 a=$(command -v argv)
 "$a" y
 "$(cygpath -m "$a")" z

@@ -3,7 +3,7 @@
 #
 # Environment: BENCH (this directory), SHELLEXE (the shell timed),
 # FLOOREXE (a do-nothing CRT program), U and
-# M (Git's usr/bin and mingw64/bin), REPO (the scratch repository), and
+# M (Git's usr/bin and native bin), REPO (the scratch repository), and
 # REPOU, SNAPU, CWDU, TMPW (paths as the wrapper spells them).
 set -u
 work=$(pwd)
@@ -35,8 +35,8 @@ setup)
     printf 'int util(void);\n' >src/util.h
     printf 'a\nb\nc\n' >src/a.txt
     printf 'a\nB\nc\n' >src/b.txt
-    g="$M/git.exe -c user.name=bench -c user.email=bench@example.invalid"
-    $g init -q && $g add . && $g commit -qm initial || exit 1
+    g() { "$M/git.exe" -c user.name=bench -c user.email=bench@example.invalid "$@"; }
+    g init -q && g add . && g commit -qm initial || exit 1
     echo changed >>notes.txt
     exit 0
     ;;
@@ -46,7 +46,8 @@ prep)
         sed "s/'/'\"'\"'/g" | while IFS= read -r c; do
         printf '%s\n' "source $SNAPU 2>/dev/null || true && export TEMP='$TMPW' TMP='$TMPW' && shopt -u extglob 2>/dev/null || true && { \\builtin unalias -- 'unsetenv'; \\builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval '$c' < /dev/null && pwd -P >| $CWDU"
     done >"$work/wrapped.txt"
-    sed -n 's/^.*### *//p' "$BENCH/batch.txt" >"$work/ext.txt"
+    # Quote the executable directories for installs under Program Files.
+    sed -n 's/^.*### *//p' "$BENCH/batch.txt" | sed 's/\$[UM]/"&"/g' >"$work/ext.txt"
     exit 0
     ;;
 esac

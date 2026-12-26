@@ -117,6 +117,9 @@ struct Defer {      // blocks freed while the store was held: 4 KiB
 };
 
 struct Store {
+    Str cursor;
+    i64 charpos;
+    iz bytepos;
     Arena    a;
     byte    *base;          // start of the store's memory
     byte    *mark;          // innermost subshell's watermark, or 0
@@ -125,6 +128,7 @@ struct Store {
     u32      serial;        // innermost subshell, for deduplication
     byte    *floor;         // outermost subshell's watermark, or 0
     b32      vproc;         // a vproc's: may end before vprocs it starts
+    b32      image;         // a background image's: no stale bytes in blocks
     i32      hold;          // holders of views at this level: frees wait
     Defer   *defer;         // what they wait to free, newest first
 };
@@ -155,6 +159,7 @@ static byte *salloc(Store *st, iz size)
 // sees garbage at once rather than whenever the block is reused.
 static void sput(Store *st, void *p, i32 c)
 {
+    if (p==st->cursor.data) st->cursor = {};
     #ifdef STORE_POISON
     __builtin_memset(p, 0x55, (uz)16<<c);
     #endif
@@ -244,13 +249,36 @@ static void storerehold(Store *st, i32 hold)
     if (!hold && st->defer && st->defer->len) sflush(st);
 }
 
+// Like salloc then a copy, but writing each byte once. Only an image
+// clears the rest of the block: the closure audit reads every word of
+// it, and a reused block holds old bytes. Elsewhere nothing reads past
+// the length, which test builds check by filling the rest instead.
 static Str sclone(Store *st, Str s)
 {
     Str r = {};
     if (s.data) {
-        r.data = (u8 *)salloc(st, s.len?s.len:1);
+        iz   size = s.len ? s.len : 1;
+        i32  c    = sizeclass(size);
+        iz   real = c<NFREE ? (iz)16<<c : (size + 15) & -16;
+        byte *p;
+        if (c < NFREE && st->free[c]) {
+            Free *f = st->free[c];
+            st->free[c] = f->next;
+            p = (byte *)f;
+        } else {
+            p = (byte *)allocraw<Block>(&st->a, real/16);
+        }
+        r.data = (u8 *)p;
         r.len  = s.len;
         copybytes(r.data, s.data, s.len);
+        if (st->image) {
+            __builtin_memset(p+s.len, 0, (uz)(real-s.len));
+        }
+        #ifdef STORE_POISON
+        else {
+            __builtin_memset(p+s.len, 0x55, (uz)(real-s.len));
+        }
+        #endif
     }
     return r;
 }
@@ -319,6 +347,7 @@ static Watermark storeenter(Store *st)
 
 static void storeleave(Store *st, Watermark *w)
 {
+    st->cursor = {};
     for (Journal *j = st->log; j; j = j->next) {
         *j->slot = j->old;
     }
@@ -349,6 +378,8 @@ struct File {
     i32    tty;      // F_OS: isatty, cached by fileistty (0 unknown,
                      // 1 no, 2 yes, 3 a console without VT, Windows)
     i32    seek;     // F_OS: seekable, cached by fileseekable (0 unknown)
+    i32    stage;    // a pipeline's read end: the level of the subshell that
+                     // is the stage reading it, else 0
     Handle h;        // F_OS
     Buf   *cap;      // F_CAPTURE: command substitution output
     Str    mem;      // F_MEM: here-document or pipeline text
@@ -569,6 +600,7 @@ struct Spawnto {
     Handle proc;   // BADHANDLE if it did not start
     i64    pid;
     b32    retry;  // not a program after all: run the stage as a vproc
+    b32    job;    // for a background job or coprocess, not a stage
 };
 
 enum : i32 {  // the trap table: EXIT, signals 1-64, then the others
@@ -679,7 +711,7 @@ struct EdRead {   // what read -e asks of the editor
 };
 
 // PCG64 (XSL RR 128/64): a 128-bit state and an odd increment that
-// selects the stream, as 64-bit halves (i686 has no 128-bit integer).
+// selects the stream, as 64-bit halves.
 struct Pcg {
     u64 lo, hi;
     u64 inclo, inchi;
@@ -976,6 +1008,7 @@ struct Shell {
     u64      entryign;     // ignored on entry, as programs start
     u64      asyncign;     // INT and QUIT in a background job: ignored
                            // unless trapped, as bash without job control
+    b32      trapacts;     // some trap has had an action: BASH_COMMAND shows
     i32      intrap;       // running trap actions
     i32      trapbusy;     // DEBUG, ERR, RETURN actions running: not again
     b32      debugdone;    // the parent ran DEBUG for this stage's command
@@ -1167,8 +1200,10 @@ static void sigpipe(Shell *sh)
 
 static b32 fileistty(Shell *, File *);
 
-// Write to one of the shell's descriptors, through its current file.
-static b32 fdwrite(Shell *sh, i32 fd, Str s)
+// Write to one of the shell's descriptors, through its current file. A
+// pipe without readers is the writer's death (sigpipe), unless it writes
+// as a program of its own (applets.cpp), which finds it in writeerr.
+static b32 fdwrite(Shell *sh, i32 fd, Str s, b32 program = 0)
 {
     sh->writeerr = E_BADF;
     if (fd<0 || fd>=FDMAX) return 0;
@@ -1210,7 +1245,7 @@ static b32 fdwrite(Shell *sh, i32 fd, Str s)
         break;
     }
     if (err == E_PIPE) {
-        sigpipe(sh);
+        if (!program) sigpipe(sh);
     } else if (err && sh->sched->cur->intr) {
         sigtaken(sh);  // a signal that kills this level does so now
     }

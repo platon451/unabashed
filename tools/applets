@@ -1,0 +1,295 @@
+#!/bin/sh
+# tools/applets: compare the programs src/applets.cpp does in-process
+# with the real ones.
+#
+# usage: tools/applets SHELL BINDIR WORKDIR
+#   SHELL    the shell under test, as C:/...
+#   BINDIR   the programs: w64devkit's bin or Git's usr/bin
+#   WORKDIR  a scratch directory, made and removed, outside the repository
+#
+# Each command runs in a fresh directory of fixtures, once with
+# UNABASHED_APPLETS=0, where the program does it, and once with =trace.
+# Output, errors, status and the files left must be equal, and the trace
+# must tell what the case expects: "+" done in-process, "-" the program
+# started, "." either. Prints the differences and a count; the status is
+# 0 if there are none. With APPLETS_PARTS=N and APPLETS_PART=K (0 to N-1)
+# it does every Nth command only, for N runs side by side.
+if [ -z "${APPLETS_INNER-}" ]; then
+    [ $# = 3 ] || { sed -n 's/^# \{0,1\}//; 2,/^$/p' "$0" >&2; exit 2; }
+    here=$(cd "$(dirname "$0")" && pwd)
+    APPLETS_INNER=1
+    export APPLETS_INNER
+    unset BASH_ENV ENV
+    exec "$1" -O msyspath "$here/applets" "$@"
+fi
+
+bin=$(cd "$2" && pwd) || exit 2
+mkdir -p "$3" && work=$(cd "$3" && pwd) || exit 2
+real=$PATH
+shell=$1
+kit=
+[ -e "$bin/busybox.exe" ] && kit=1
+n=0 bad=0 seq=0
+
+fixtures() {
+    cd "$work" || exit 2
+    [ -e d/ro ] && chmod u+w d/ro
+    rm -rf d && mkdir -p "$work/d/dir/sub" && cd "$work/d" || exit 2
+    printf 'one\ntwo\nthree\n' >a
+    printf 'x\ny' >nonl
+    : >empty
+    printf 'a\r\nb\r\n' >crlf
+    printf '\0\1\377\n\0bin\n' >bin
+    printf 'sp\n' >'with space'
+    printf 'u\n' >'grüße'
+    for ((i=0; i<3000; i++)); do echo "line $i of the bigger file"; done >big
+    head -c 8192 big >page
+    printf 'exe\n' >tool.exe
+    printf 'readonly\n' >ro; chmod a-w ro
+}
+
+run() {  # run MODE COMMAND: $out, $err, $status, $files, $trace
+    fixtures
+    PATH=$bin:$real UNABASHED_APPLETS=$1 "$bin/timeout.exe" 20 "$shell" --norc -O msyspath -c \
+        "export UNABASHED_APPLETS; $2" >"$work/out" 2>"$work/err" </dev/null
+    status=$?
+    PATH=$bin:$real
+    out=$(cksum <"$work/out")
+    trace=$(sed -n 's/^unabashed: [a-z]*: //p' "$work/err" | sort -u | tr '\n' ' ')
+    err=$(sed '/^unabashed: [a-z]*: /d' "$work/err")
+    files=$(find . | sort; cksum a nonl empty crlf big tool* new* 2>/dev/null)
+    PATH=$real
+}
+
+t() {  # t EXPECT COMMAND
+    seq=$((seq+1))
+    [ $((seq % ${APPLETS_PARTS:-1})) = "${APPLETS_PART:-0}" ] || return 0
+    run 0 "$2"
+    local out0=$out err0=$err status0=$status files0=$files
+    run trace "$2"
+    local why=
+    [ "$out" = "$out0" ] || why="$why output"
+    [ "$err" = "$err0" ] || why="$why errors"
+    [ "$status" = "$status0" ] || why="$why status:$status0/$status"
+    [ "$files" = "$files0" ] || why="$why files"
+    case $1$trace in
+    '+in-process '|'-started '|.*) ;;
+    *) why="$why expected:$1 got:${trace:-nothing}" ;;
+    esac
+    n=$((n+1))
+    if [ -n "$why" ]; then
+        bad=$((bad+1))
+        echo "DIFF $2:$why"
+        [ "$err" = "$err0" ] || printf '  %s\n  %s\n' "$err0" "$err" | head -6
+    fi
+}
+
+# only(K, G): the expectation for the kit's and for Git's programs
+by() { [ -n "$kit" ] && t "$1" "$3" || t "$2" "$3"; }
+
+# cat
+t + 'cat a'
+t + 'cat a nonl a'
+t + 'cat empty'
+t + 'cat crlf bin'
+t + 'cat "with space" grüße'
+t + 'cat big'
+t + 'cat dir/../a ./a'
+t + 'cat "$PWD/a"'
+t + 'cat <a'
+t + 'cat <bin'
+t - 'cat </dev/null >new'
+t + 'printf "x\0y" | cat'
+t + 'cat big | cat | cat'
+t + 'cat <<<text'
+t + 'cat >new <<EOF
+here $((1+1))
+EOF'
+t + 'x=$(cat a); echo "[$x]"'
+t + 'cat a >>new; cat nonl >>new'
+t + '{ read x; cat; } <a'
+t + '{ cat; read x; echo "$?$x"; } <a'
+t + 'cat a >new && cat new >new2'
+t + 'cd dir; cat ../a'
+t + 'V=1 cat a; echo "[$V]"'
+t + '"cat" a'
+t + 'command cat a'
+t - 'cat nosuch'
+t - 'cat a nosuch nonl'
+t - 'cat dir'
+t - 'cat -n a'
+t - 'cat - <a'
+t - 'cat -- a'
+t - 'cat "*"'
+# (busybox does not notice, and would go on for ever)
+[ -n "$kit" ] || t - 'cat a >>a'
+[ -n "$kit" ] || t - 'cat a nonl >>nonl'
+[ -n "$kit" ] || t - 'cat <a >>a'
+t - 'cat a. '
+t - 'cat <&-'
+t - 'cat a >&-'
+t - 'cat a >/dev/full'
+t - 'cat a/'
+t - 'cat ""'
+t - 'cat /dev/null'
+t . 'exec cat a'
+t . 'trap "echo int" INT; cat a'
+t - 'cat a & wait'
+t . '(cat a) & wait'
+t . '(cat a; cat nonl) & wait'
+t . 'coproc cat a; wait'
+t . 'cat <(echo psub)'
+t . 'cat big | read x; echo "${PIPESTATUS[1]}"'
+
+# head
+t + 'head a'
+t + 'head big'
+t + 'head -n 2 a'
+t + 'head -n2 a'
+t + 'head -2 a'
+t + 'head -n 0 a'
+t + 'head -n 99999 big'
+t + 'head -c 5 a'
+t + 'head -c5 bin'
+t + 'head -c 70000 big'
+t + 'head -n 5 nonl'
+t + 'head empty'
+t + 'head -n 1 crlf'
+t + 'cat big | head -n 3'
+t + 'printf "a\nb\nc\n" | head -n 1'
+t + '{ head -n 1; cat; } <a'
+t + '{ head -n 2000; cat; } <big'
+t + '{ head -n 1; cat; } <<<$'"'"'h1\nh2'"'"
+t + '{ head -n 1; head -n 1; } <a'
+t + 'head -n 1 <a'
+by - + 'head -c 2 <a'
+by . + '{ head -c 2; cat; } <a'
+t - 'head a nonl'
+t - 'head -n -1 a'
+t - 'head -n 1k a'
+t - 'head -q a'
+t - 'head -n'
+t - 'head -n 01 a'
+t - 'head nosuch'
+t - 'head dir'
+
+# wc
+t + 'wc -l a'
+t + 'wc -c a'
+t + 'wc -l big; wc -c big'
+t + 'wc -l <a'
+t + 'wc -c <a'
+t + '{ wc -c; cat; } <a'
+t + '{ wc -l; cat; } <a'
+t + '{ wc -c; cat; } <<<text'
+t + 'wc -l nonl; wc -c empty'
+t + 'cat big | wc -l'
+t + 'cat bin | wc -c'
+t + 'echo "$(wc -l <big)"'
+t + 'wc -l "with space"'
+t - 'wc a'
+t - 'wc -w a'
+t - 'wc -lc a'
+t - 'wc -l a nonl'
+t - 'wc -l grüße'
+t - '{ read x; wc -c; } <a'
+t - 'wc -c <page'
+t - 'wc -l nosuch'
+t - 'wc -l dir'
+
+# basename and dirname
+for s in a/b.c a/b b.c a//b.c a/b/ a//b// ./a ../a .hidden a/.c 'a b/c d' a.b.c x/y=z; do
+    t + "basename '$s'"
+    t + "basename '$s' .c"
+    t + "dirname '$s'"
+done
+t + 'basename .c .c'
+t + 'basename abc abc'
+t + 'basename C:/x/y.z .z'
+t + 'dirname C:/x/y'
+t + 'dirname C:/x/y/z/'
+t + 'd=$(dirname "$PWD/a"); [ "$d" = "$PWD" ] || echo "$d" | tail -c 3'
+t - 'dirname C:/x'
+t - 'dirname C:/'
+t - 'basename a b c'
+t - 'basename ""'
+t - 'basename -a a/b c/d'
+t - 'basename "a*"'
+t - 'basename grüße'
+t - 'dirname "a\b/c"'
+t . 'dirname /a'
+t . 'dirname /a/b'
+t . 'basename /'
+t . 'basename /usr/lib/x.so .so'
+t . 'dirname //a'
+t . 'dirname a/b c/d'
+t - 'basename'
+t - 'dirname'
+
+# rm
+t + 'rm a'
+t + 'rm -f a nosuch nonl'
+t + 'rm -f'
+t + 'rm -f nosuch'
+t + 'rm -rf a nosuch'
+t + 'rm -r -f a'
+t + 'rm "with space"; rm grüße'
+t + 'exec 3<a; rm a; cat <&3'
+t - 'rm nosuch'
+t - 'rm a nonl'
+t - 'rm dir'
+t - 'rm -rf dir'
+t - 'rm -f dir'
+t - 'rm -f ro'
+t - 'rm -i a </dev/null'
+t - 'rm -v a'
+t - 'rm'
+by + - 'rm -f tool'
+
+# mkdir
+t + 'mkdir new'
+t + 'mkdir -p new'
+t + 'mkdir -p new1/b/c new2'
+t + 'mkdir -p dir dir/sub'
+t + 'mkdir dir/new'
+t - 'mkdir dir'
+t - 'mkdir a'
+t - 'mkdir -p a/b'
+t - 'mkdir -p a'
+t - 'mkdir new/b'
+t - 'mkdir new1 new2'
+t - 'mkdir -m 700 new'
+t - 'mkdir -pv new'
+t - 'mkdir'
+
+# touch
+t + 'touch new'
+t + 'touch new1 new2'
+t + 'touch a dir'
+t - 'touch -- a'
+t + 'touch a; [ a -nt big ]; echo $?'
+t - 'touch dir/no/such'
+t - 'touch -c new'
+t - 'touch -d @0 a'
+t - 'touch'
+by + - 'touch tool'
+
+# where others would run
+t . 'cat() { echo function; }; cat a'
+t . 'alias cat="echo alias"; eval "cat a"'
+t . 'set -x; cat a'
+t . 'set -e; cat nosuch; echo not reached'
+t . 'cat a | sort | head -n 1'
+t . 'trap "echo chld" CHLD; cat a'
+t . 'trap "echo bye" EXIT; cat a'
+t . 'set -o pipefail; cat big big big big big big | head -n 1; echo $?'
+t . 'for f in a nonl; do cat $f; done | wc -l'
+t . 'if cat a >/dev/null; then echo yes; fi; ! cat a'
+t . 'type -t cat; hash cat; hash -t cat >/dev/null; echo $?'
+t . 'UNABASHED_APPLETS=0 cat a'
+t . 'set -m; cat a'
+
+cd / && chmod u+w "$work/d/ro" 2>/dev/null
+rm -rf "$work/d" "$work/out" "$work/err"
+echo "$n commands, $bad differ"
+[ $bad = 0 ]

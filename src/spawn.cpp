@@ -27,6 +27,7 @@ struct Sniff {
     Str    line;  // FK_SCRIPT: what follows #!, up to CR or LF
     b32    ape;   // starts with MZqFpD (an Actually Portable Executable)
     b32    stub;  // a w64devkit busybox alias stub (bbstub)
+    b32    leaf;  // a busybox applet that starts no programs (bbleaf)
 };
 
 struct SniffEntry {
@@ -37,10 +38,21 @@ struct SniffEntry {
     Sniff       s;
 };
 
+// One bounded snapshot of the last converted child environment. Like
+// file sniffs it belongs to the process, never to a subshell's store.
+struct ChildEnv {
+    Arena space;
+    Slice<Str> input, output;
+    Str cwd;
+    i64 bashpid;
+    b32 native;
+};
+
 struct SniffCache {
     Arena       a;
     byte       *base;
     SniffEntry *root;
+    ChildEnv    env;
 };
 
 enum : iz {
@@ -50,8 +62,9 @@ enum : iz {
 
 static SniffCache *newsniffcache(Arena *perm)
 {
-    // at most a sixteenth of what perm has left (small fuzz arenas), by
-    // its reservation: its end is only what is committed so far
+    // At most a sixteenth of the remaining reservation for sniffs,
+    // plus a quarter of that for converted environments. The arena's
+    // end is only what is committed so far.
     byte       *lim = perm->mem ? perm->mem->limit : perm->end;
     iz          len = (lim - perm->beg) / 16;
     SniffCache *c   = alloc<SniffCache>(perm);
@@ -59,23 +72,40 @@ static SniffCache *newsniffcache(Arena *perm)
     c->base  = (byte *)allocbytes(perm, len);
     c->a.beg = c->base;
     c->a.end = c->base + len;
+    c->env.space.beg = (byte *)allocbytes(perm, len/4);
+    c->env.space.end = c->env.space.beg + len/4;
     return c;
 }
 
 struct SniffFile {
     Os    *os;
     Handle h;
+    u8    *buf;
+    i64    base;
+    iz     len;
 };
+
+// PE headers and imports are read a few bytes at a time, often from
+// the same page. Keep one window for the lifetime of this open file.
+enum { SNIFFWINDOW = 4096 };
 
 static iz sniffread(void *ctx, i64 off, u8 *buf, iz len)
 {
     SniffFile *f = (SniffFile *)ctx;
-    if (os_seek(f->os, f->h, off, 0) != off) return 0;
     iz n = 0;
     while (n < len) {
-        iz got = os_read(f->os, f->h, buf+n, len-n);
-        if (got <= 0) break;
-        n += got;
+        i64 pos = off + n;
+        if (pos<f->base || pos>=f->base+f->len) {
+            if (os_seek(f->os, f->h, pos, 0) != pos) break;
+            f->base = pos;
+            f->len = os_read(f->os, f->h, f->buf, SNIFFWINDOW);
+            if (f->len <= 0) break;
+        }
+        iz start = (iz)(pos - f->base);
+        iz take = f->len - start;
+        if (take > len-n) take = len-n;
+        copybytes(buf+n, f->buf+start, take);
+        n += take;
     }
     return n;
 }
@@ -88,7 +118,7 @@ static Str missingdll(Shell *sh, Arena *a, Str native, Slice<Str> env)
 {
     Opened o = os_open(sh->os, *a, native, OF_READ|OF_OWN, 0);
     if (o.err) return {};
-    SniffFile f = {sh->os, o.h};
+    SniffFile f = {sh->os, o.h, allocbytes(a, SNIFFWINDOW), 0, 0};
     PeInfo pe = pesniff(sniffread, &f, *a, a);
     os_close(sh->os, o.h);
 
@@ -115,7 +145,7 @@ static Str missingdll(Shell *sh, Arena *a, Str native, Slice<Str> env)
         for (iz d = 0; !found && d < dirs.len; d++) {
             Arena t = *a;
             Str path = concat(&t, dirs[d], dll);
-            Stat  s = os_stat(sh->os, t, path, 1|ST_OWN);
+            Stat  s = os_stat(sh->os, t, path, 1|ST_OWN|ST_NOEXEC);
             found = !s.err && s.type==FT_FILE;
         }
         if (!found) return dll;
@@ -141,6 +171,49 @@ static b32 bbstub(SniffFile *f, Arena scratch, PeInfo pe, Stat st)
         if (Str{buf+i, want.len} == want) return 1;
     }
     return 0;
+}
+
+// Is a program name a busybox applet that never starts another program?
+static b32 leafapplet(Str name)
+{
+    static Str const names[] = {
+        "base32", "base64", "basename", "cat", "chmod", "cksum", "cmp",
+        "comm", "cp", "crc32", "cut", "date", "dd", "df", "diff", "dirname",
+        "dos2unix", "du", "echo", "egrep", "expand", "expr", "factor",
+        "false", "fgrep", "fold", "grep", "head", "hexdump", "id", "join",
+        "ln", "ls", "md5sum", "mkdir", "mktemp", "mv", "nl", "nproc", "od",
+        "paste", "printf", "pwd", "readlink", "realpath", "rev", "rm",
+        "rmdir", "sed", "seq", "sha1sum", "sha256sum", "sha512sum", "shuf",
+        "sleep", "sort", "split", "stat", "sum", "sync", "tac", "tail",
+        "tee", "test", "touch", "tr", "true", "truncate", "uname",
+        "unexpand", "uniq", "unix2dos", "uudecode", "uuencode", "wc",
+        "which", "whoami", "xxd", "yes",
+    };
+    if (name.len>4 && equalfold(taketail(name, 4), ".exe")) name = cuttail(name, 4);
+    for (iz i = 0; i < countof(names); i++) {
+        if (equalfold(name, names[i])) return 1;
+    }
+    return 0;
+}
+
+// Is an image busybox itself under the name of such an applet, as in
+// w64devkit: like the busybox.exe beside it in its size and its first
+// bytes, which take in the PE header's time stamp and checksum? Not a
+// stub, which starts busybox.exe.
+static b32 bbleaf(Shell *sh, Arena scratch, Str native, PeInfo pe, Stat st, Str head)
+{
+    Str name = lastpart(native);
+    if (!pe.crt || pe.posix || pe.ours || !leafapplet(name)) return 0;
+    Str  bb = concat(&scratch, takehead(native, native.len-name.len), "busybox.exe");
+    Stat b  = os_stat(sh->os, scratch, bb, 1|ST_OWN|ST_NOEXEC);
+    if (b.err || b.type!=FT_FILE || b.size!=st.size) return 0;
+    Opened o = os_open(sh->os, scratch, bb, OF_READ|OF_OWN, 0);
+    if (o.err) return 0;
+    u8 buf[SNIFFHEAD];
+    SniffFile f = {sh->os, o.h, allocbytes(&scratch, SNIFFWINDOW), 0, 0};
+    iz n = sniffread(&f, 0, buf, countof(buf));
+    os_close(sh->os, o.h);
+    return n==countof(buf) && Str{buf, n}==head;
 }
 
 // What the file at a canonical native path holds, given its status.
@@ -171,7 +244,7 @@ static Sniff sniff(Shell *sh, Arena *a, Str native, Stat st)
     Opened o = os_open(sh->os, scratch, native, OF_READ|OF_OWN, 0);
     if (o.err) return s;  // not remembered: perhaps locked for now
     u8 head[SNIFFHEAD];
-    SniffFile f = {sh->os, o.h};
+    SniffFile f = {sh->os, o.h, allocbytes(&scratch, SNIFFWINDOW), 0, 0};
     iz n = sniffread(&f, 0, head, countof(head));
     Str h = {head, n};
     if (startswith(h, "#!")) {
@@ -186,6 +259,7 @@ static Sniff sniff(Shell *sh, Arena *a, Str native, Stat st)
         s.kind = s.pe.ok ? FK_PE : FK_MZ;
         s.ape  = startswith(h, "MZqFpD");
         s.stub = bbstub(&f, scratch, s.pe, st);
+        s.leaf = bbleaf(sh, scratch, native, s.pe, st, h);
     }
     os_close(sh->os, o.h);
 
@@ -293,7 +367,7 @@ static b32 canexec(Shell *sh, Stat st)
 // has one or ends in a dot. The result is relative when the PATH entry
 // is, as bash shows it.
 template<i32 why = W_COMMAND>
-static Str pathsearch(Shell *sh, Arena *a, Str path, Str name, iz nth = 0)
+static Str pathsearch(Shell *sh, Arena *a, Str path, Str name, iz nth = 0, Located *hit = 0)
 {
     b32 exts  = tryexts(sh, name);
     u8  sep   = listsep(sh);
@@ -305,7 +379,7 @@ static Str pathsearch(Shell *sh, Arena *a, Str path, Str name, iz nth = 0)
         Str base = joinpath(a, dir, name);
         for (iz e = -1; e < (exts ? countof(winexts) : 0); e++) {
             Str  cand = e<0 ? base : concat(a, base, winexts[e]);
-            Stat st   = pathstat(sh, *a, cand, 1|why);
+            Stat st   = pathstat(sh, *a, cand, 1|why, nth ? 0 : hit, a);
             if (st.err || st.type==FT_DIR) continue;
             if (!canexec(sh, st)) {
                 lose = lose.data ? lose : cand;
@@ -320,15 +394,15 @@ static Str pathsearch(Shell *sh, Arena *a, Str path, Str name, iz nth = 0)
 }
 
 // Search PATH for the nth match of an executable name.
-static Str pathlookup(Shell *sh, Arena *a, Str name, iz nth = 0)
+static Str pathlookup(Shell *sh, Arena *a, Str name, iz nth = 0, Located *hit = 0)
 {
     Got g = getplain(sh, a, "PATH");
     if (!g.set) {
         // As bash: only the working directory, giving the bare name
-        Stat st = pathstat(sh, *a, name, 1|W_COMMAND);
+        Stat st = pathstat(sh, *a, name, 1|W_COMMAND, hit, a);
         return !nth && !st.err && st.type!=FT_DIR ? name : Str{};
     }
-    return pathsearch(sh, a, g.value, name, nth);
+    return pathsearch(sh, a, g.value, name, nth, hit);
 }
 
 // A path the shell was given to run, as it runs it (locate): in native
@@ -437,17 +511,26 @@ static Str envvalue(Slice<Str> env, Str name)  // ignoring case, or null
 static Slice<Str> envexes(Shell *sh, Arena *a, Slice<Str> env)
 {
     static Str paths[] = {"HOME", "SHELL", "TMPDIR", "TMP", "TEMP"};
+    // TEMP and TMP commonly name the same directory. Reuse the last
+    // probe only within this child, never across commands.
+    Str last = {};
+    b32 exe = 0;
     for (iz i = 0; i < env.len; i++) {
         Cut n = cut(env[i], '=');
         if (!n.ok || !n.tail.len) continue;
         for (iz k = 0; k < countof(paths); k++) {
             if (n.head != paths[k]) continue;
-            Arena t = *a;
-            Str   p = slashify(&t, n.tail, '/');
-            if (!hasdrive(p) || os_stat(sh->os, t, p, 1|ST_OWN).err!=E_NOENT) break;
-            Str path = concat(&t, p, ".exe");
-            Stat x = os_stat(sh->os, t, path, 1|ST_OWN);
-            if (!x.err && x.type==FT_FILE) env[i] = concat(a, env[i], ".exe");
+            if (n.tail != last) {
+                last = n.tail;
+                exe = 0;
+                Arena t = *a;
+                Str   p = slashify(&t, n.tail, '/');
+                if (!hasdrive(p) || os_stat(sh->os, t, p, 1|ST_OWN|ST_NOEXEC).err!=E_NOENT) break;
+                Str path = concat(&t, p, ".exe");
+                Stat x = os_stat(sh->os, t, path, 1|ST_OWN|ST_NOEXEC);
+                exe = !x.err && x.type==FT_FILE;
+            }
+            if (exe) env[i] = concat(a, env[i], ".exe");
             break;
         }
     }
@@ -458,11 +541,10 @@ static Slice<Str> envexes(Shell *sh, Arena *a, Slice<Str> env)
 // msys shell: the variables its runtime converts at startup (environ.cc
 // conv_envvars) in Windows form, so that it imports them back as they
 // were, and everything else as is.
-static Slice<Str> msyschildenv(Shell *sh, Arena *a, Slice<Str> env)
+static Slice<Str> convertmsys(Shell *sh, Arena *a, Slice<Str> env)
 {
     static Str lists[] = {"PATH", "ORIGINAL_PATH", "LD_LIBRARY_PATH"};
     static Str paths[] = {"HOME", "SHELL", "TMPDIR", "TMP", "TEMP"};
-    if (sh->pathmode != PM_MSYS) return env;
     PathCtx    c = pathctx(sh, a, {});
     Slice<Str> r = {};
     for (iz i = 0; i < env.len; i++) {
@@ -482,16 +564,15 @@ static Slice<Str> msyschildenv(Shell *sh, Arena *a, Slice<Str> env)
         }
         r = push(a, r, e);
     }
-    return envexes(sh, a, r);
+    return r;
 }
 
 // The environment for a native program started by an msys shell:
 // msysenv's conversions, the drives' directories (=X:) as they are,
 // and SYSTEMROOT and WINDIR when missing, as the MSYS2 runtime adds
 // them (recorded: MSYSTEM is not added).
-static Slice<Str> nativechildenv(Shell *sh, Arena *a, Slice<Str> env)
+static Slice<Str> convertnative(Shell *sh, Arena *a, Slice<Str> env)
 {
-    if (sh->pathmode != PM_MSYS) return env;
     Slice<Str> rest   = {};
     Slice<Str> drives = {};
     for (iz i = 0; i < env.len; i++) {
@@ -502,7 +583,7 @@ static Slice<Str> nativechildenv(Shell *sh, Arena *a, Slice<Str> env)
         }
     }
     PathCtx    c = pathctx(sh, a, {});
-    Slice<Str> r = envexes(sh, a, msysenv(&c, a, rest));
+    Slice<Str> r = msysenv(&c, a, rest);
     for (iz i = 0; i < drives.len; i++) r = push(a, r, drives[i]);
     Str windir = sh->paths->windir;
     if (windir.len) {
@@ -511,6 +592,55 @@ static Slice<Str> nativechildenv(Shell *sh, Arena *a, Slice<Str> env)
         if (!envvalue(r, "WINDIR").data)     r = push(a, r, concat(a, "WINDIR=", windir));
     }
     return r;
+}
+
+static Slice<Str> copyenv(Arena *a, Slice<Str> env)
+{
+    Str *v = alloc<Str>(a, env.len);
+    for (iz i = 0; i < env.len; i++) v[i] = clone(a, env[i]);
+    return {v, env.len, env.len};
+}
+
+// Compare the actual exports, including _=, temporary assignments and
+// functions. A generation alone can repeat after subshell rollback. The
+// mount table is fixed for the lifetime of this shell's sniff cache.
+static Slice<Str> childenv(Shell *sh, Arena *a, Slice<Str> env, b32 native)
+{
+    if (sh->pathmode != PM_MSYS) return env;
+    ChildEnv *c = sh->sniffs ? &sh->sniffs->env : 0;
+    if (c && c->input.data && c->native==native && c->bashpid==sh->bashpid &&
+        c->cwd==sh->cwd && c->input.len==env.len) {
+        iz i = 0;
+        while (i<env.len && env[i]==c->input[i]) i++;
+        // A concurrent stage can replace the cache before this child
+        // starts. Give the caller its own copy and re-probe .exe names.
+        if (i==env.len) return envexes(sh, a, copyenv(a, c->output));
+    }
+    Slice<Str> out = native ? convertnative(sh, a, env) : convertmsys(sh, a, env);
+    if (c) {
+        Arena t = c->space;
+        iz need = sh->cwd.len + (env.len+out.len)*(iz)sizeof(Str) + 2*(iz)sizeof(Str);
+        for (iz i = 0; i < env.len; i++) need += env[i].len;
+        for (iz i = 0; i < out.len; i++) need += out[i].len;
+        if (need < t.end-t.beg) {
+            c->input = copyenv(&t, env);
+            c->output = copyenv(&t, out);
+            c->cwd = clone(&t, sh->cwd);
+            c->bashpid = sh->bashpid;
+            c->native = native;
+        }
+    }
+    return envexes(sh, a, out);
+}
+
+static Slice<Str> msyschildenv(Shell *sh, Arena *a, Slice<Str> env)
+{
+    return childenv(sh, a, env, 0);
+}
+
+static Slice<Str> nativechildenv(Shell *sh, Arena *a, Slice<Str> env)
+{
+    return childenv(sh, a, env, 1);
 }
 
 
@@ -546,16 +676,12 @@ struct Target {
                          // descriptors above 2 pass in lpReserved2
     b32        self;     // our own shell, which opens /dev/fd/N itself
     b32        cygwin;   // an MSYS2 or Cygwin program
+    b32        detach;   // needs no console (Spawn.detach)
+    i32        applet;   // AP_*: what runapplet may do in its place
+    Slice<Str> args;     // for that, the arguments as the program gets them
 };
 
-// A file to run, by the name the shell has for it: its native path and
-// status, with msys mode's .exe suffix rule.
-struct Located {
-    Str  native;
-    Str  ext;     // extension the lookup appended, if any
-    Stat st;
-    i32  err;
-};
+static i32 appletkind(Str name);  // applets.cpp
 
 static Located locate(Shell *sh, Arena *a, Str path)
 {
@@ -631,7 +757,7 @@ static Target selftarget(Shell *sh, Arena *a, Str image, i32 width,
 {
     Target t = {};
     Str path2 = concat(a, installroot(image), "/etc/fstab");
-    Stat   f = os_stat(sh->os, *a, path2, 1|ST_OWN);
+    Stat   f = os_stat(sh->os, *a, path2, 1|ST_OWN|ST_NOEXEC);
     b32    msys = personaof(argv[0], !f.err) == PM_MSYS;
     t.path    = image;
     t.cmdline = cmdline(a, argv, msys ? SPLIT_CYGWIN : SPLIT_MSVCRT);
@@ -647,7 +773,7 @@ static Str stubbusybox(Shell *sh, Arena *a, Str native, Stat st, Sniff s)
 {
     if (!s.stub) return {};
     Str  bb = concat(a, takehead(native, native.len-lastpart(native).len), "busybox.exe");
-    Stat b  = os_stat(sh->os, *a, bb, 1|ST_OWN);
+    Stat b  = os_stat(sh->os, *a, bb, 1|ST_OWN|ST_NOEXEC);
     return !b.err && b.type==FT_FILE ? bb : Str{};
 }
 
@@ -684,10 +810,17 @@ static Target imagetarget(Shell *sh, Arena *a, Str native, Stat st, Sniff s,
         t.cmdline = cmdline(a, argv, SPLIT_CYGWIN);
         t.env     = msyschildenv(sh, a, env);
         t.cygwin  = 1;
+        t.detach  = 1;  // for a native child it makes a hidden console
+        Str dir = takehead(native, native.len-lastpart(native).len);
+        if (s.pe.posix==POSIX_MSYS && sh->pathmode==PM_MSYS && hasext(dir, "/usr/bin/")) {
+            t.applet = appletkind(lastpart(native));  // coreutils'
+            t.args   = argv;
+        }
         return t;
     }
 
     t.crtslot = s.pe.crt ? s.pe.width : 0;
+    t.detach  = s.leaf;
     if (sh->pathmode == PM_NATIVE) {
         // A busybox alias stub would run busybox.exe as the applet it
         // is named after: skip it, unless the applet is overridden
@@ -702,6 +835,9 @@ static Target imagetarget(Shell *sh, Arena *a, Str native, Stat st, Sniff s,
             t.cmdline = cmdline(a, v, SPLIT_MSVCRT);
             t.env     = env;
             t.crtslot = s.pe.width;  // busybox.exe, an msvcrt program
+            t.detach  = leafapplet(applet);
+            t.applet  = appletkind(applet);
+            t.args    = v;
             return t;
         }
         // busybox-w32's libtool hack (w64devkit issue 50)
@@ -717,6 +853,8 @@ static Target imagetarget(Shell *sh, Arena *a, Str native, Stat st, Sniff s,
         }
         t.cmdline = cmdline(a, v, SPLIT_MSVCRT);
         t.env     = env;
+        t.applet  = s.leaf ? appletkind(lastpart(native)) : 0;
+        t.args    = v;
         return t;
     }
 
@@ -732,6 +870,8 @@ static Target imagetarget(Shell *sh, Arena *a, Str native, Stat st, Sniff s,
     for (iz i = 0; i < rest.len; i++) v = push(a, v, rest[i]);
     t.cmdline = cmdline(a, v, SPLIT_MSYS);
     t.env     = cenv;
+    t.applet  = s.leaf ? appletkind(lastpart(native)) : 0;
+    t.args    = v;
     return t;
 }
 
@@ -842,7 +982,8 @@ static Str findinterp(Shell *sh, Arena *a, Str interp)
 // kind of target decides the image, the command line's quoting and
 // conversions, and the environment (notes/m5a.md, step 7). #! lines
 // nest up to four deep.
-static Target wintarget(Shell *sh, Arena *a, Str path, Str *argv, iz argc, Slice<Str> env)
+static Target wintarget(Shell *sh, Arena *a, Str path, Str *argv, iz argc, Slice<Str> env,
+                        Located *hit = 0)
 {
     Target     t = {};
     Slice<Str> v = {};
@@ -851,7 +992,7 @@ static Target wintarget(Shell *sh, Arena *a, Str path, Str *argv, iz argc, Slice
 
     Str file = path;
     for (i32 depth = 0;; depth++) {
-        Located l = locate(sh, a, file);
+        Located l = !depth && hit && hit->native.data ? *hit : locate(sh, a, file);
         if ((l.err==E_NOENT || (LIBMODE && hostnoent(l.err))) && !depth && unixpath(sh, file)) {
             // busybox-w32: a missing /bin/X, /usr/bin/X, /sbin/X or
             // /usr/sbin/X is X by name (configure's SHELL=/bin/sh)

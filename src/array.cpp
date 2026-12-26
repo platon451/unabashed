@@ -1,9 +1,9 @@
 // Arrays: indexed and associative, in the store
 //
 // An indexed array is a vector of (index, value) elements sorted by
-// index. While it is dense, element i sits at position i and lookup is
-// direct; otherwise lookup is a binary search. Appending is amortized
-// constant either way.
+// index. While its indices are consecutive, lookup is direct; otherwise
+// it is a binary search. The block keeps free room at both ends, so
+// inserting and deleting at either end is amortized constant.
 //
 // An associative array reproduces bash's hash table exactly, because
 // its iteration order is visible: FNV-1 over signed chars, a power of
@@ -32,7 +32,8 @@ struct HItem {
 struct Array {
     Elem   *e;          // indexed: sorted by idx
     iz      len;
-    iz      cap;
+    iz      cap;        // slots from e to the end of the block
+    iz      front;      // free slots before e
     HItem **bucket;     // associative
     iz      nbuckets;
     iz      n;
@@ -62,11 +63,14 @@ static i64 amax(Array *a)
 // Position of idx, or -(insertion point)-1 when absent.
 static iz afind(Array *a, i64 idx)
 {
-    if (idx>=0 && idx<a->len && a->e[idx].idx==idx) {
-        return (iz)idx;  // dense so far
-    }
     if (!a->len || idx>amax(a)) {
         return -a->len - 1;
+    }
+    if (idx >= a->e[0].idx) {
+        i64 d = idx - a->e[0].idx;
+        if (d<a->len && a->e[d].idx==idx) {
+            return (iz)d;  // consecutive so far
+        }
     }
     iz lo = 0, hi = a->len;
     while (lo < hi) {
@@ -86,6 +90,29 @@ static Str *aget(Array *a, i64 idx)
     return i<0 ? 0 : &a->e[i].val;
 }
 
+// Free the element block, which starts before e.
+static void afreeblock(Store *st, Array *a)
+{
+    if (a->e) {
+        sfree(st, a->e - a->front, (a->front+a->cap)*(iz)sizeof(Elem));
+    }
+}
+
+// Move the elements to a block twice their number. Growing for the low
+// end puts most of the room in front of them, else all of it behind.
+static void agrow(Store *st, Array *a, b32 low)
+{
+    iz    total = a->len<4 ? 8 : 2*a->len;
+    iz    room  = total - a->len;
+    iz    front = low ? room - room/4 : 0;
+    Elem *ne    = (Elem *)salloc(st, total*(iz)sizeof(Elem));
+    copybytes(ne+front, a->e, a->len*(iz)sizeof(Elem));
+    afreeblock(st, a);
+    a->e     = ne + front;
+    a->front = front;
+    a->cap   = total - front;
+}
+
 // Store a value (already store memory) at idx, freeing any old one.
 static void aput(Store *st, Array *a, i64 idx, Str val)
 {
@@ -96,16 +123,21 @@ static void aput(Store *st, Array *a, i64 idx, Str val)
         return;
     }
     i = -i - 1;
-    if (a->len == a->cap) {
-        iz    cap = a->cap ? 2*a->cap : 8;
-        Elem *ne  = (Elem *)salloc(st, cap*(iz)sizeof(Elem));
-        copybytes(ne, a->e, a->len*(iz)sizeof(Elem));
-        sfree(st, a->e, a->cap*(iz)sizeof(Elem));
-        a->e   = ne;
-        a->cap = cap;
+    b32 low = i < a->len - i;  // nearer the front: move what is before i
+    if (low ? !a->front : a->len==a->cap) {
+        agrow(st, a, low);
     }
-    for (iz k = a->len; k > i; k--) {
-        a->e[k] = a->e[k-1];
+    if (low) {
+        a->e--;
+        a->front--;
+        a->cap++;
+        for (iz k = 0; k < i; k++) {
+            a->e[k] = a->e[k+1];
+        }
+    } else {
+        for (iz k = a->len; k > i; k--) {
+            a->e[k] = a->e[k-1];
+        }
     }
     a->e[i].idx = idx;
     a->e[i].val = val;
@@ -117,8 +149,18 @@ static void adel(Store *st, Array *a, i64 idx)
     iz i = afind(a, idx);
     if (i < 0) return;
     sfreestr(st, a->e[i].val);
-    for (iz k = i+1; k < a->len; k++) {
-        a->e[k-1] = a->e[k];
+    if (i < a->len-1-i) {
+        for (iz k = i; k > 0; k--) {
+            a->e[k] = a->e[k-1];
+        }
+        a->e[0] = {};
+        a->e++;
+        a->front++;
+        a->cap--;
+    } else {
+        for (iz k = i+1; k < a->len; k++) {
+            a->e[k-1] = a->e[k];
+        }
     }
     a->len--;
 }
@@ -165,20 +207,24 @@ static void hgrow(Store *st, Array *a)
 // Store a value (already store memory) under key, freeing any old one.
 static void hput(Store *st, Array *a, Str key, Str val)
 {
-    HItem *t = hfind(a, key);
-    if (t) {
-        sfreestr(st, t->val);
-        t->val = val;
-        return;
+    u32 h = hashkey(key);
+    if (a->n) {
+        for (HItem *t = a->bucket[h & (a->nbuckets-1)]; t; t = t->next) {
+            if (t->hash==h && t->key==key) {
+                sfreestr(st, t->val);
+                t->val = val;
+                return;
+            }
+        }
     }
     if (a->n >= a->nbuckets*2) {
         hgrow(st, a);
     }
-    t = (HItem *)salloc(st, sizeof(HItem));
-    t->hash = hashkey(key);
+    HItem *t = (HItem *)salloc(st, sizeof(HItem));
+    t->hash = h;
     t->key  = sclone(st, key);
     t->val  = val;
-    iz i = t->hash & (a->nbuckets-1);
+    iz i = h & (a->nbuckets-1);
     t->next = a->bucket[i];
     a->bucket[i] = t;
     a->n++;
@@ -260,7 +306,7 @@ static void afree(Store *st, Array *a)
         for (iz i = 0; i < a->len; i++) {
             sfreestr(st, a->e[i].val);
         }
-        sfree(st, a->e, a->cap*(iz)sizeof(Elem));
+        afreeblock(st, a);
     }
     sfree(st, a, sizeof(Array));
 }
@@ -285,6 +331,11 @@ static void aclear(Store *st, Array *a)
             sfreestr(st, a->e[i].val);
         }
         a->len = 0;
+        if (a->front) {
+            a->e    -= a->front;
+            a->cap  += a->front;
+            a->front = 0;
+        }
     }
 }
 

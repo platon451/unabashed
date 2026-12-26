@@ -990,11 +990,7 @@ static int runcase(Case const *c, char *out, int outlen, double *secs, Snap *lef
     *secs = nowsec() - t0;
     if (fiber) {
         void *data = 0;
-        #if defined(__x86_64__)
         __asm volatile ("mov %%gs:0x20, %0" : "=r"(data));
-        #elif defined(__i386__)
-        __asm volatile ("mov %%fs:0x10, %0" : "=r"(data));
-        #endif
         if (data!=fiber || *(void **)data!=(void *)0x5eed) r = -8888;  // altered
         ConvertFiberToThread();
     }
@@ -1725,8 +1721,7 @@ static int check(int quick, int confined)
         }
     }
 
-    // 32-bit: four runs fit in 2 GiB of address space, beside the host's
-    fails += !checkconcurrent(sizeof(void *)==8 ? 8 : 4, quick ? 5 : 20);
+    fails += !checkconcurrent(8, quick ? 5 : 20);
 
     int avail = 0;
     if (!PeekNamedPipe(sentr, 0, 0, 0, &avail, 0) || avail) {

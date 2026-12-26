@@ -76,20 +76,30 @@ static void expansionerror(Shell *, Arena, Str msg, b32 internal = 0);
 static void reportederror(Shell *, Arena, Str msg, b32 posixends = 0);
 static void fatalerror(Shell *, Arena, Str msg);
 static Arith evalarith(Shell *, Arena *, Str);
-static Slice<Str> expandwords(Shell *, Arena *, Word *, i32 flags);
+static Slice<Str> expandwords(Shell *, Arena *, Word *, i32 flags, Slice<Str> = {});
 static Arith evalinteger(Shell *, Arena *, Str);
 static Arith arithraw(Shell *, Arena *, Str);
 static void checkstack(Shell *);
 
-static X *newx(Shell *sh, Arena *a)
+static X *newx(Shell *sh, Arena *a, iz cap = 64)
 {
     X *x = alloc<X>(a);
     x->sh    = sh;
     x->a     = a;
-    x->data  = Buf(a, 64);
-    x->flags = Buf(a, 64);
+    x->data  = Buf(a, cap);
+    x->flags = Buf(a, cap);
     return x;
 }
+
+struct ByteStops {
+    u8 stop[256] = {};
+
+    constexpr ByteStops(char const *chars)
+    {
+        for (; *chars; chars++) stop[(u8)*chars] = 1;
+        stop[0] = 1;
+    }
+};
 
 // Does the word expand to itself, one field, under any flags? None of
 // its bytes starts an expansion, quotes, a tilde, a brace expansion, a
@@ -273,6 +283,20 @@ static iz skipdollar(Shell *sh, Arena *a, Str s, iz i, b32 dquote = 0, b32 *ende
         if (ended) *ended = 0;
         return s.len;
     }
+    // The scan parses the text only to find its end, which is the same
+    // for the same text each time a loop comes by
+    Sched *sc    = sh->sched;
+    Str    rest  = cuthead(s, i);
+    u32    flags = 1 | !!dquote<<1 | !!sh->shopt[S_EXTGLOB]<<2 | !!sh->opt[O_POSIX]<<3 |
+                   !!sh->shopt[S_EXTQUOTE]<<4;
+    for (iz k = 0; k < countof(sc->scans); k++) {
+        ScanMemo *m = sc->scans + k;
+        if (m->flags==flags && startswith(rest, {m->text, m->len})) {
+            if (ended) *ended = 1;
+            return i + m->len;
+        }
+    }
+
     Lexer *L = newlexer(a, {});
     L->extglob = sh->shopt[S_EXTGLOB];
     L->posix   = sh->opt[O_POSIX];
@@ -288,7 +312,18 @@ static iz skipdollar(Shell *sh, Arena *a, Str s, iz i, b32 dquote = 0, b32 *ende
         if (deep)  *deep  = 1;
         return s.len;
     }
-    return skipexpansion(L, s, i, dquote, ended, failed);
+    b32 found = 0;
+    iz  e     = skipexpansion(L, s, i, dquote, &found, failed);
+    if (ended) *ended = found;
+    Str text = {s.data+i, e-i};
+    if (found && text.len<=(iz)sizeof(sc->scans[0].text) && find(text, "<<")<0) {
+        // A here-document's body can follow the end: not remembered
+        ScanMemo *m = sc->scans + sc->scannext++%countof(sc->scans);
+        m->len   = (i32)text.len;
+        m->flags = flags;
+        copybytes(m->text, text.data, text.len);
+    }
+    return e;
 }
 
 // Is the $((...)) from s[i] to s[e] arithmetic? Otherwise it is a
@@ -1202,8 +1237,23 @@ static Str utf8substring(X *x, Str name, Str v, i64 off, Str len, b32 haslen)
         b = utf8skip(v, 0, start);
     } else {
         start = off;
-        b     = utf8skip(v, 0, start);
+        // Only remember an owned scalar, never a temporary expansion.
+        // Store recycling and subshell rollback invalidate the cursor.
+        Store *st = x->sh->store;
+        Value *val = v.len>=256 ? rawlookup(x->sh, name) : 0;
+        b32 keep = val && !val->dyn && !val->arr && val->str.data==v.data && val->str.len==v.len;
+        if (keep && st->cursor.data==v.data && st->cursor.len==v.len && start>=st->charpos) {
+            b = utf8skip(v, st->bytepos, start-st->charpos);
+            b.n += st->charpos;
+        } else {
+            b = utf8skip(v, 0, start);
+        }
         if (b.n < start) return Str{v.data, 0};
+        if (keep) {
+            st->cursor = v;
+            st->charpos = start;
+            st->bytepos = b.at;
+        }
     }
     iz lim = v.len;
     if (haslen) {
@@ -1295,7 +1345,9 @@ static Param getelems(X *x, Str name, Str sub, b32 length)
         r.list  = 1;
         r.star  = sub=="*";
         r.array = 1;
-        if (arr) {
+        if (arr && length) {
+            r.ln = acount(arr);  // only counted: no list
+        } else if (arr) {
             AList l = alist(x->a, arr, 0);
             r.lv = l.vals;
             r.li = l.idx;
@@ -1377,7 +1429,7 @@ static Got getelem(Shell *sh, Arena *a, Str name, Str sub)
 // Does the variable have a value, or for an array, has it been assigned?
 static b32 valuevisible(Value *v)
 {
-    return v && (v->str.data || v->dyn || (v->arr && v->arr->isset));
+    return v && (v->str.data || v->hasnum || v->dyn || (v->arr && v->arr->isset));
 }
 
 // Is the variable associative: an array with keys, one declared -A
@@ -2826,8 +2878,13 @@ static void expandtext(X *x, Str s, i32 ctx, iz from = 0)
             continue;
         }
 
-        xputc(x, c, lit);
-        i++;
+        // This byte is literal. Batch the following bytes up to anything
+        // special in any context, including subscripts and :~ assignments.
+        static constexpr ByteStops special("$`'\"\\[<>:~");
+        iz beg = i++;
+        while (i<s.len && !special.stop[s[i]]) i++;
+        if (i==beg+1) xputc(x, c, lit);
+        else xput(x, span(s.data+beg, s.data+i), lit);
     }
     x->text   = outer;
     x->textdq = outerdq;
@@ -3086,6 +3143,7 @@ static PathCtx pathctx(Shell *sh, Arena *a, Str path)
     c.cwd     = sh->cwd.len ? sh->cwd : c.cwd;  // startup's, before sh->cwd
     c.bashpid = sh->bashpid;
     if (c.mode==PM_NATIVE && hasdrive(path) && (path.len==2 || !pathsep(path[2]))) {
+        c.drivecwd = alloc<Str>(a, 26);
         drivecwds(sh, a, c.drivecwd);
     }
     return c;
@@ -3142,7 +3200,15 @@ static Str fullpathname(Shell *sh, Arena *a, Str path)
     return joinpath(a, sh->wd, path);
 }
 
-static Stat pathstat(Shell *, Arena, Str, b32);  // exec.cpp
+// A command lookup can retain the selected file for the imminent spawn.
+struct Located {
+    Str  native;
+    Str  ext;     // extension the lookup appended, if any
+    Stat st;
+    i32  err;
+};
+
+static Stat pathstat(Shell *, Arena, Str, b32, Located * = 0, Arena * = 0);  // exec.cpp
 
 // Is a resolved /proc entry ours: /proc/self or /proc/$$?
 static b32 procself(Shell *sh, PathRes r)
@@ -3360,10 +3426,15 @@ static b32 simpleexpand(Shell *sh, Arena *a, Str text, Slice<Str> *out)
         if (!s.value.len) return 1;  // unquoted empty: removed
         b32 ifsset;
         Str ifs = ifsvalue(sh, a, &ifsset);
-        u8  stop[256] = {};
-        for (iz i = 0; i < ifs.len; i++) stop[ifs[i]] = 1;
-        stop['*'] = stop['?'] = stop['['] = stop['('] = 1;
-        stop['\\'] = stop['\r'] = stop[0] = 1;
+        static constexpr ByteStops usual("*?[(\\\r \t\n");
+        u8 custom[256];
+        u8 const *stop = usual.stop;
+        if (ifs != " \t\n") {
+            static constexpr ByteStops fixed("*?[(\\\r");
+            __builtin_memcpy(custom, fixed.stop, sizeof(custom));
+            for (iz i = 0; i < ifs.len; i++) custom[ifs[i]] = 1;
+            stop = custom;
+        }
         for (iz i = 0; i < s.value.len; i++) {
             if (stop[s.value[i]]) return 0;
         }
@@ -3449,9 +3520,9 @@ static i32 wordctx(Shell *sh, Word *w)
 
 // Expand a list of words into fields, with brace expansion, splitting
 // and pathname expansion as the flags allow.
-static Slice<Str> expandwords(Shell *sh, Arena *a, Word *words, i32 flags)
+// They go after those in out.
+static Slice<Str> expandwords(Shell *sh, Arena *a, Word *words, i32 flags, Slice<Str> out)
 {
-    Slice<Str> out = {};
     b32 braces = sh->opt[O_BRACEEXPAND] && !(flags & XW_NOBRACE);
     b32 split  = !(flags & XW_NOSPLIT);
     b32 doglob = !(flags & XW_NOGLOB) && !sh->opt[O_NOGLOB];
@@ -3719,7 +3790,11 @@ static Str expandregex(Shell *sh, Arena *a, Str text, i32 ctx = 0)
 // Expand a here-document body.
 static Str expandheredoc(Shell *sh, Arena *a, Str body)
 {
-    X *x = newx(sh, a);
+    // Unlike a word, quotes and glob characters in the body are literal.
+    iz i = 0;
+    while (i<body.len && body[i]!='$' && body[i]!='`' && body[i]!='\\') i++;
+    if (i==body.len) return body;
+    X *x = newx(sh, a, body.len>64 ? body.len : 64);
     x->nosplit = 1;
     expandinto(x, body, XC_HEREDOC);
     return finish(&x->data);
@@ -3812,7 +3887,7 @@ static Sub evalsub(Shell *sh, Arena *a, Str name, Str sub, Str word, b32 raw = 0
     }
     if (r.idx < 0) {
         v = lookup(sh, name);  // the subscript may have run code
-        i64 top = v && v->arr ? amax(v->arr) : v && v->str.data ? 0 : -1;
+        i64 top = v && v->arr ? amax(v->arr) : v && (v->str.data || v->hasnum) ? 0 : -1;
         r.idx = (i64)((u64)r.idx + (u64)top + 1);  // wraps, as bash
         if (r.idx < 0) {
             if (word.data) badarraysub(sh, *a, word);
@@ -4174,7 +4249,7 @@ static b32 assigncompound(Shell *sh, Arena scratch, Str name, Str body, i32 flag
             setelem(sh, scratch, name, ind, {}, it.val, eflags|(it.append ? SV_APPEND : 0));
             ind = (i64)((u64)ind + 1);
         }
-        assigned(sh, assignslot(sh, scratch, name, flags|SV_FORCE), name, flags);
+        assigned(sh, assignslot(sh, scratch, name, flags|SV_FORCE), name, flags|SV_ELEMENT);
         return 1;
     }
 
@@ -4288,7 +4363,7 @@ static b32 assigncompound(Shell *sh, Arena scratch, Str name, Str body, i32 flag
         val->arr = dst;
     }
     dst->isset = 1;
-    assigned(sh, val, name, flags);
+    assigned(sh, val, name, flags|SV_ELEMENT);
     if (failed) compoundfail(sh);
     return 1;
 }

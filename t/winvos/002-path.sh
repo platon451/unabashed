@@ -10,7 +10,7 @@ command -v ls
 type -P cat.exe
 argv a 'b c' '' 'd"e' 'f\' '*'
 echo "status $?"
-argv32 x
+argv.exe x
 C:/w64/bin/argv.exe y
 /c/w64/bin/argv z
 nosuch

@@ -1,4 +1,4 @@
-// Win32 platform layer: no CRT, no headers, runs on Windows XP and later
+// Win32 platform layer for Windows x64: no CRT, no headers
 // A root includes the core, then this module, then its startup code
 // (main_win32.cpp for the executable).
 //
@@ -19,6 +19,7 @@ enum : i32 {
     CREATE_NO_WINDOW             = 0x08000000,
     CREATE_SUSPENDED             = 4,
     CREATE_UNICODE_ENVIRONMENT   = 0x400,
+    DETACHED_PROCESS             = 8,
     DUPLICATE_SAME_ACCESS        = 2,
     EXTENDED_STARTUPINFO_PRESENT = 0x80000,
     ERROR_ACCESS_DENIED          = 5,
@@ -26,6 +27,7 @@ enum : i32 {
     ERROR_DIRECTORY              = 267,
     ERROR_FILE_NOT_FOUND         = 2,
     ERROR_FILENAME_EXCED_RANGE   = 206,
+    ERROR_INVALID_HANDLE         = 6,
     ERROR_INVALID_PARAMETER      = 87,
     ERROR_MORE_DATA              = 234,
     ERROR_NO_DATA                = 232,
@@ -107,6 +109,25 @@ struct FileAttributes {  // WIN32_FILE_ATTRIBUTE_DATA
 };
 static_assert(sizeof(FileAttributes) == 36);
 
+struct FileStatBasic {  // FILE_STAT_BASIC_INFORMATION
+    u64      index;
+    Filetime ctime;
+    Filetime atime;
+    Filetime mtime;
+    Filetime change;
+    i64      alloc;
+    i64      size;
+    u32      attr;
+    u32      reparsetag;
+    u32      nlink;
+    u32      devtype;
+    u32      devchars;
+    u32      reserved;
+    u64      volume;  // its low half is the serial number FileInfo has
+    u64      id[2];
+};
+static_assert(sizeof(FileStatBasic) == 104);
+
 struct FileInfo {  // BY_HANDLE_FILE_INFORMATION
     u32      attr;
     Filetime ctime;
@@ -179,13 +200,13 @@ struct StartupInfo {  // STARTUPINFOW
     uz   output;
     uz   error;
 };
-static_assert(sizeof(StartupInfo) == (sizeof(void *)==8 ? 104 : 68));
+static_assert(sizeof(StartupInfo) == 104);
 
 struct StartupInfoEx {  // STARTUPINFOEXW
     StartupInfo si;
     void       *attrs;
 };
-static_assert(sizeof(StartupInfoEx) == (sizeof(void *)==8 ? 112 : 72));
+static_assert(sizeof(StartupInfoEx) == 112);
 
 struct JobLimits {  // JOBOBJECT_EXTENDED_LIMIT_INFORMATION
     i64 proctime, jobtime;
@@ -197,7 +218,7 @@ struct JobLimits {  // JOBOBJECT_EXTENDED_LIMIT_INFORMATION
     u64 io[6];
     uz  procmem, jobmem, peakprocmem, peakjobmem;
 };
-static_assert(sizeof(JobLimits) == (sizeof(void *)==8 ? 144 : 112));
+static_assert(sizeof(JobLimits) == 144);
 
 struct JobPort {  // JOBOBJECT_ASSOCIATE_COMPLETION_PORT
     uz key;
@@ -282,6 +303,7 @@ W32(void *, MapViewOfFile(uz, i32, i32, i32, iz));
 W32(b32,    UnmapViewOfFile(void *));
 W32(uz,     OpenEventW(i32, b32, c16 *));
 W32(uz,     CreateThread(uz, uz, u32 (__stdcall *)(void *), void *, i32, i32 *));
+W32(b32,    CreateDirectoryW(c16 *, uz));
 W32(uz,     CreateFileW(c16 *, i32, i32, uz, i32, i32, uz));
 W32(uz,     CreateNamedPipeW(c16 *, i32, i32, i32, i32, i32, i32, uz));
 W32(b32,    ConnectNamedPipe(uz, uz));
@@ -352,6 +374,7 @@ W32(b32,    SetInformationJobObject(uz, i32, void *, i32));
 W32(b32,    UnregisterWaitEx(uz, uz));
 W32(b32,    SetEndOfFile(uz));
 W32(b32,    SetFilePointerEx(uz, i64, i64 *, i32));
+W32(b32,    SetFileTime(uz, Filetime *, Filetime *, Filetime *));
 W32(b32,    SetHandleInformation(uz, i32, i32));
 W32(uz,     OpenProcess(i32, b32, i32));
 W32(b32,    IsProcessInJob(uz, uz, b32 *));
@@ -394,6 +417,9 @@ static b32  lib_handle(Os *, uz h, b32 counted);
 static void lib_unhandle(Os *, uz h);
 static b32  lib_hard(Os *);
 static u8  *lib_ahead(Os *, iz cap);
+#if !UB_LIBRARY
+static u8 *lib_ahead(Os *, iz) { return 0; }  // never called: see api.cpp
+#endif
 static void lib_unahead(Os *, u8 *buf, iz cap);
 static void lib_spawnlock(Os *, b32 lock);
 static void lib_spawned(Os *, uz proc, i64 pid, u64 sigign, b32 shared, b32 injob);
@@ -589,13 +615,13 @@ struct PipeLocalInfo {  // FILE_PIPE_LOCAL_INFORMATION
     u32 outquota, writequota, state, end;
 };
 
+using GetFileInformationByNameFn = b32 (__stdcall *)(c16 const *, i32, void *, u32);
 using NtQueryInformationFileFn = i32 (__stdcall *)(uz, IoStatusBlock *, void *, u32, i32);
 using NtQueryInformationProcessFn = i32 (__stdcall *)(uz, i32, void *, u32, u32 *);
-using NtWow64ReadFn = i32 (__stdcall *)(uz, u64, void *, u64, u64 *);
 
 // The signal channel (notes/m5b.md, step 6): every shell maps a
-// section named for its pid, where another of our shells (32- or
-// 64-bit alike) sets signals for it, and sets an event named likewise.
+// section named for its pid, where another of our shells sets signals
+// for it, and sets an event named likewise.
 enum : u32 { CHANMAGIC = 0x75736967 };  // "usig"
 
 struct ChanSig {
@@ -632,14 +658,11 @@ struct Os {
     Fibers fibers;
     void (__stdcall *now)(Filetime *);  // precise clock where available
     NtQueryInformationFileFn queryfile;  // ntdll, resolved at run time
+    GetFileInformationByNameFn statbyname;  // Windows 11 24H2, or null
     NtQueryInformationProcessFn queryproc;  // ntdll, likewise
-    // A 32-bit build on 64-bit Windows (WOW64): ntdll's calls that read
-    // a 64-bit process's memory, else null
-    NtQueryInformationProcessFn queryproc64;
-    NtWow64ReadFn               read64;
-    b32 (__stdcall *iswow64)(uz, b32 *);  // IsWow64Process, XP SP2
     Str  exe;  // this program, for self-spawning (os_spawn with an image)
     b32  (__stdcall *cancelsync)(uz);    // CancelSynchronousIo, Vista
+    b32  (__stdcall *setfileinfo)(uz, i32, void *, i32);  // Vista
     // RtlGenRandom (XP), from advapi32 when entropy is first wanted, so
     // that shells that never ask do not load it
     u8   (__stdcall *genrandom)(void *, u32);
@@ -663,6 +686,7 @@ struct Os {
     Helper    *idle;
     i32        nhelpers;
     Hent      *htab[64];
+    uz         disks[64];  // disk handles need no Wobj; invalidated on close
     Hent      *freehent;
     Wobj      *freeobj;
     Lend      *lends;
@@ -686,7 +710,10 @@ struct Os {
     i32        recentlock; // atomic: guards recent
     b32        lateattach; // Windows 8: attach after CreateProcess
     b32        xp;         // Windows XP: 32767-character environments
-    b32        noconsole;  // children get CREATE_NO_WINDOW
+    b32        spawnready; // console and job setup done for the first child
+    b32        noconsole;  // the shell started without a console
+    i32        hidden;     // then: 1 once it has one no one sees, for its
+                           // children (hideconsole), -1 if it cannot
     i64        freq;       // QueryPerformanceCounter ticks per second
     i64        youngticks; // 100 ms: programs judged at a Ctrl-C
     Recent     recent[32];
@@ -713,6 +740,12 @@ struct Os {
     u32        wtick;      // GetTickCount when the buffer began
     uz         werrh;      // a flush to this handle failed
     u8         wbuf[1<<14];
+    // One private, read-only disk file. The OS position is at rend,
+    // the logical position at rend-(rlen-roff). See plt_seek.
+    uz         rfile;
+    i64        rend;
+    i32        roff, rlen;
+    u8         rbuf[1<<14];
     i64        kidutime;   // reaped programs' CPU time (reapcpu), 100 ns
     i64        kidstime;
 
@@ -768,6 +801,18 @@ static b32 writeall(uz h, u8 *buf, iz len)
 }
 
 
+// Restore the file offset before another operation can observe it.
+// A duplicate or an inherited handle would share the kernel position.
+static void syncread(Os *os)
+{
+    if (os->roff < os->rlen) {
+        if (!SetFilePointerEx(os->rfile, os->roff-os->rlen, &os->rend, 1)) {
+            os->rfile = 0;
+        }
+    }
+    os->roff = os->rlen = 0;
+}
+
 // Write out the coalesced output. A failure shows at the handle's next
 // write. Every platform call but os_write to that same file does this
 // first, so whatever can observe the file (a program, a stat, another
@@ -775,6 +820,7 @@ static b32 writeall(uz h, u8 *buf, iz len)
 // do exits.
 static void flushw(Os *os)
 {
+    if (os->rlen) syncread(os);
     if (!os->wlen) return;
     if (!writeall(os->wpend, os->wbuf, os->wlen)) os->werrh = os->wpend;
     os->wlen = 0;
@@ -871,7 +917,7 @@ static Str16 widepath(Arena *a, Str path)
         return rel;  // GetFullPathNameW would strip a trailing dot
     }
     for (i32 cap = 300;;) {
-        c16 *buf = alloc<c16>(a, cap+6);
+        c16 *buf = allocraw<c16>(a, cap+6);
         i32  len = GetFullPathNameW(rel.data, cap, buf+6, 0);
         if (!len || len>0x8000) {
             return rel;
@@ -994,12 +1040,27 @@ static void maybefree(Os *os, Wobj *w)
     os->freeobj = w;
 }
 
+// Remember only disk handles. A collision just costs another query.
+static uz *diskslot(Os *os, uz h)
+{
+    return os->disks + ((h>>2) & (countof(os->disks) - 1));
+}
+
+static i32 filetype(Os *os, uz h)
+{
+    uz *slot = diskslot(os, h);
+    if (h && *slot==h) return FILE_TYPE_DISK;
+    i32 type = GetFileType(h);
+    if (type==FILE_TYPE_DISK) *slot = h;
+    return type;
+}
+
 // What kind of object a handle refers to: 0 for files, which never
 // block and need no state.
-static i32 classify(uz h)
+static i32 classify(Os *os, uz h)
 {
     i32 mode = 0;
-    switch (GetFileType(h)) {
+    switch (filetype(os, h)) {
     case FILE_TYPE_PIPE:
         return K_PIPE;
     case FILE_TYPE_CHAR:
@@ -1010,21 +1071,26 @@ static i32 classify(uz h)
 }
 
 // Register a new handle that is not a duplicate of a registered one.
-static Wobj *track(Os *os, uz h)
+static Wobj *trackkind(Os *os, uz h, i32 kind)
 {
-    i32 kind = h==INVALID_HANDLE_VALUE ? 0 : classify(h);
     if (!kind) return 0;
     Wobj *w = newobj(os, kind);
     reg(os, h, w);
     return w;
 }
 
+static Wobj *track(Os *os, uz h)
+{
+    i32 kind = h==INVALID_HANDLE_VALUE ? 0 : classify(os, h);
+    return trackkind(os, h, kind);
+}
+
 // How a handle is open: OF_READ, OF_WRITE, or 0 if unknown. A console's
 // input only reads and its output only writes, as in busybox-w32 (Git
 // Bash's console takes both ways); anything else as its access says.
-static i32 handleaccess(Os *os, uz h)
+static i32 handleaccesskind(Os *os, uz h, i32 kind)
 {
-    switch (classify(h)) {
+    switch (kind) {
     case K_CONIN:  return OF_READ;
     case K_CONOUT: return OF_WRITE;
     }
@@ -1036,6 +1102,11 @@ static i32 handleaccess(Os *os, uz h)
     enum { FILE_READ_DATA = 1, FILE_WRITE_DATA = 2, FILE_APPEND_DATA = 4 };
     i32 r = access&FILE_READ_DATA ? OF_READ : 0;
     return r | (access&(FILE_WRITE_DATA|FILE_APPEND_DATA) ? OF_WRITE : 0);
+}
+
+static i32 handleaccess(Os *os, uz h)
+{
+    return handleaccesskind(os, h, classify(os, h));
 }
 
 static void reserveahead(Os *os, Wobj *w, iz extra)
@@ -2132,32 +2203,16 @@ static b32 exited(uz proc)
     return !WaitForSingleObject(proc, 0);
 }
 
-// Another process's memory, read as its own bitness lays it out: from
-// a WOW64 build, a 64-bit process's through ntdll's Wow64 calls (its
-// addresses may lie past 4 GiB, and its PEB is not the one
-// NtQueryInformationProcess reports).
+// The native PEB returned to an x64 caller.
 struct Remote {
     uz  proc;
     u64 peb;     // 0 if unknown
-    b32 wide;    // 64-bit pointers
-    b32 via64;   // read with Os.read64
 };
 
 static Remote remote(Os *os, uz proc)
 {
     Remote r = {};
     r.proc = proc;
-    r.wide = sizeof(uz) == 8;
-    b32 wow64 = 1;
-    if (os->queryproc64 && os->iswow64(proc, &wow64) && !wow64) {
-        u64 pbi[6] = {};  // PROCESS_BASIC_INFORMATION64
-        if (!os->queryproc64(proc, 0, pbi, sizeof(pbi), 0)) {
-            r.peb   = pbi[1];
-            r.wide  = 1;
-            r.via64 = 1;
-        }
-        return r;
-    }
     uz pbi[6] = {};  // PROCESS_BASIC_INFORMATION
     if (os->queryproc && !os->queryproc(proc, 0, pbi, sizeof(pbi), 0)) {
         r.peb = pbi[1];
@@ -2165,30 +2220,24 @@ static Remote remote(Os *os, uz proc)
     return r;
 }
 
-static b32 rread(Os *os, Remote *r, u64 addr, void *buf, iz len)
+static b32 rread(Remote *r, u64 addr, void *buf, iz len)
 {
     if (!addr) return 0;
-    if (r->via64) {
-        u64 n = 0;
-        return !os->read64(r->proc, addr, buf, (u64)len, &n) && n==(u64)len;
-    }
     iz n = 0;
     return ReadProcessMemory(r->proc, (void *)(uz)addr, buf, len, &n) && n==len;
 }
 
 // The pointer at addr in the process, 0 if unknown.
-static u64 rptr(Os *os, Remote *r, u64 addr)
+static u64 rptr(Remote *r, u64 addr)
 {
     u64 v = 0;
-    u32 v32 = 0;
-    if (r->wide) return rread(os, r, addr, &v, 8) ? v : 0;
-    return rread(os, r, addr, &v32, 4) ? v32 : 0;
+    return rread(r, addr, &v, sizeof(v)) ? v : 0;
 }
 
 // The pointer in slot i of a process's PEB, 0 if unknown.
-static u64 pebslot(Os *os, Remote *r, iz i)
+static u64 pebslot(Remote *r, iz i)
 {
-    return r->peb ? rptr(os, r, r->peb + (u64)(i*(r->wide ? 8 : 4))) : 0;
+    return r->peb ? rptr(r, r->peb + (u64)i*sizeof(uz)) : 0;
 }
 
 // A process's id from its handle (GetProcessId is XP SP1), 0 if unknown.
@@ -2206,21 +2255,21 @@ static i32 procpid(Os *os, uz proc)
 static b32 consoleimage(Os *os, uz proc)
 {
     Remote r    = remote(os, proc);
-    u64    base = pebslot(os, &r, 2);  // ImageBaseAddress
+    u64    base = pebslot(&r, 2);  // ImageBaseAddress
     if (!base) return 0;
     i32 nt = 0;  // IMAGE_DOS_HEADER.e_lfanew
-    if (!rread(os, &r, base+0x3c, &nt, 4) || nt<0) return 0;
+    if (!rread(&r, base+0x3c, &nt, 4) || nt<0) return 0;
     c16 subsystem = 0;  // IMAGE_OPTIONAL_HEADER.Subsystem, PE32 or PE32+
-    if (!rread(os, &r, base+(u64)nt+0x5c, &subsystem, 2)) return 0;
+    if (!rread(&r, base+(u64)nt+0x5c, &subsystem, 2)) return 0;
     return subsystem == 3;  // IMAGE_SUBSYSTEM_WINDOWS_CUI
 }
 
-// Offsets in RTL_USER_PROCESS_PARAMETERS, by pointer width
+// Offsets in x64 RTL_USER_PROCESS_PARAMETERS
 enum : iz {
     PARAMS_FLAGS = 8,
+    PARAMS_CONSOLEFLAGS = 0x18,
+    PARAMS_IMAGEPATH = 0x60,
 };
-static iz paramsconsoleflags(b32 wide) { return wide ? 0x18 : 0x14; }
-static iz paramsimagepath(b32 wide)    { return wide ? 0x60 : 0x38; }
 
 struct Ustr {  // UNICODE_STRING
     c16  len;  // bytes
@@ -2234,9 +2283,9 @@ struct Ustr {  // UNICODE_STRING
 static b32 ignoresctrlc(Os *os, uz proc)
 {
     Remote r      = remote(os, proc);
-    u64    params = pebslot(os, &r, 4);  // ProcessParameters
+    u64    params = pebslot(&r, 4);  // ProcessParameters
     u32    flags  = 0;
-    return rread(os, &r, params+(u64)paramsconsoleflags(r.wide), &flags, 4) && flags&1;
+    return rread(&r, params+PARAMS_CONSOLEFLAGS, &flags, 4) && flags&1;
 }
 
 static i32 foldpath(c16 c)
@@ -2250,24 +2299,23 @@ static i32 foldpath(c16 c)
 static b32 sameimage(Os *os, uz proc)
 {
     Remote r      = remote(os, proc);
-    u64    params = pebslot(os, &r, 4);  // ProcessParameters
+    u64    params = pebslot(&r, 4);  // ProcessParameters
     u32    flags  = 0;
     c16    len    = 0;  // UNICODE_STRING.Length, bytes
     if (!os->selflen || !params) return 0;
-    if (r.wide != (sizeof(uz)==8)) return 0;  // another build
-    u64 at = params + (u64)paramsimagepath(r.wide);
-    if (!rread(os, &r, params+PARAMS_FLAGS, &flags, 4) ||
-        !rread(os, &r, at, &len, 2) || len/2!=os->selflen) {
+    u64 at = params + PARAMS_IMAGEPATH;
+    if (!rread(&r, params+PARAMS_FLAGS, &flags, 4) ||
+        !rread(&r, at, &len, 2) || len/2!=os->selflen) {
         return 0;
     }
-    u64 data = rptr(os, &r, at + (r.wide ? 8 : 4));  // .Buffer
+    u64 data = rptr(&r, at + 8);  // .Buffer
     if (!(flags & 1)) {  // not yet normalized: an offset from params
         data += params;
     }
     for (i32 i = 0; i < os->selflen; i += 64) {
         c16 buf[64];
         i32 len = os->selflen-i<64 ? os->selflen-i : 64;
-        if (!rread(os, &r, data+2*(u64)i, buf, 2*len)) return 0;
+        if (!rread(&r, data+2*(u64)i, buf, 2*len)) return 0;
         for (i32 k = 0; k < len; k++) {
             if (foldpath(buf[k]) != foldpath(os->self[i+k])) return 0;
         }
@@ -2281,7 +2329,7 @@ static b32 sameimage(Os *os, uz proc)
 static b32 starting(Os *os, uz proc)
 {
     Remote r     = remote(os, proc);
-    u64    flags = pebslot(os, &r, 10);  // CrossProcessFlags
+    u64    flags = pebslot(&r, 10);  // CrossProcessFlags
     return flags>>1 & 1;
 }
 
@@ -2298,7 +2346,7 @@ static i32 endmissed(Os *os, uz proc)
     if (ignoresctrlc(os, proc)) return END_SPARED;
     for (i64 end = ticks() + os->youngticks/2; !exited(proc) && ticks()<end;) {
         Remote r = remote(os, proc);
-        if (pebslot(os, &r, 3)) {  // Ldr
+        if (pebslot(&r, 3)) {  // Ldr
             if (ignoresctrlc(os, proc)) return END_SPARED;
             TerminateProcess(proc, 0xc000013a);
             WaitForSingleObject(proc, 1000);
@@ -2383,9 +2431,9 @@ static void setupjobs(Os *os)
     }
 
     Remote r      = remote(os, GetCurrentProcess());
-    byte  *params = (byte *)(uz)pebslot(os, &r, 4);
+    byte  *params = (byte *)(uz)pebslot(&r, 4);
     Ustr   path   = {};
-    if (params) __builtin_memcpy(&path, params+paramsimagepath(sizeof(uz)==8), sizeof(path));
+    if (params) __builtin_memcpy(&path, params+PARAMS_IMAGEPATH, sizeof(path));
     if (path.data && path.len/2<=countof(os->self)) {
         __builtin_memcpy(os->self, path.data, path.len);
         os->selflen = path.len / 2;
@@ -2925,6 +2973,7 @@ static void plt_decommit(Os *, byte *p, iz len)
 
 static b32 plt_write(Os *os, Handle h, u8 *buf, iz len)
 {
+    if (os->rlen) syncread(os);
     if (h == BADHANDLE) return 0;  // no handle (see plt_dup)
     Wobj *w    = lookup(os, h);
     i32   mode = 0;
@@ -2936,7 +2985,7 @@ static b32 plt_write(Os *os, Handle h, u8 *buf, iz len)
         os->werrh = 0;
         return 0;
     }
-    if (!w && (os->wlen ? h==os->wpend : GetFileType(h)==FILE_TYPE_DISK)) {
+    if (!w && (os->wlen ? h==os->wpend : filetype(os, h)==FILE_TYPE_DISK)) {
         iz room = countof(os->wbuf) - os->wlen;
         if (len > room) {
             flushw(os);
@@ -2980,7 +3029,7 @@ static b32 plt_write(Os *os, Handle h, u8 *buf, iz len)
     }
     // Only a character device can be a console: asking a file costs a
     // GetConsoleMode, a third of a write
-    if (w ? w->kind!=K_CONOUT : GetFileType(h)!=FILE_TYPE_CHAR || !GetConsoleMode(h, &mode)) {
+    if (w ? w->kind!=K_CONOUT : filetype(os, h)!=FILE_TYPE_CHAR || !GetConsoleMode(h, &mode)) {
         return writeall(h, buf, len);
     }
 
@@ -3020,11 +3069,29 @@ static iz rawread(uz h, u8 *buf, iz len)
 // file, as with ReadFile, and Ctrl-C ends the read (-1).
 static iz plt_read(Os *os, Handle h, u8 *buf, iz len)
 {
+    if (os->rfile && h==os->rfile && os->rend>=0 && len>0 && len<=countof(os->rbuf)) {
+        if (os->wlen) flushw(os);
+        if (os->roff == os->rlen) {
+            os->roff = os->rlen = 0;
+            iz n = rawread(h, os->rbuf, countof(os->rbuf));
+            if (n<=0) return n;
+            os->rend += n;
+            os->rlen = (i32)n;
+        }
+        iz n = os->rlen - os->roff;
+        if (n > len) n = len;
+        copybytes(buf, os->rbuf+os->roff, n);
+        os->roff += (i32)n;
+        return n;
+    }
     flushw(os);
+    if (h==os->rfile) os->rend = -1;
     if (h == BADHANDLE) return -1;  // no handle (see plt_dup)
     Wobj *w = lookup(os, h);
     i32   mode = 0;
-    if (!w && GetConsoleMode(h, &mode)) w = track(os, h);
+    if (!w && filetype(os, h)==FILE_TYPE_CHAR && GetConsoleMode(h, &mode)) {
+        w = track(os, h);
+    }
     if (!w || w->kind==K_CONOUT || w->kind==K_CHAR) {
         return rawread(h, buf, len);
     }
@@ -3112,12 +3179,90 @@ static i32 plt_unlink(Os *os, Arena scratch, Str path)
     return DeleteFileW(w.data) ? 0 : errnum(GetLastError());
 }
 
+static i32 plt_mkdir(Os *os, Arena scratch, Str path, i32)
+{
+    flushw(os);
+    Str16 w = widepath(&scratch, path);
+    return CreateDirectoryW(w.data, 0) ? 0 : errnum(GetLastError());
+}
+
+static i32 plt_utime(Os *os, Arena scratch, Str path, i64 mtime)
+{
+    flushw(os);
+    enum { FILE_WRITE_ATTRIBUTES = 0x100 };
+    Str16 w = widepath(&scratch, path);
+    uz h = CreateFileW(w.data, FILE_WRITE_ATTRIBUTES, FILE_SHARE_ALL, 0,
+                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
+    if (h == INVALID_HANDLE_VALUE) return errnum(GetLastError());
+    u64      t  = (u64)(mtime/100 + 116444736000000000);  // as unixns
+    Filetime ft = {(u32)t, (u32)(t>>32)};
+    i32 err = SetFileTime(h, 0, &ft, &ft) ? 0 : errnum(GetLastError());
+    CloseHandle(h);
+    return err;
+}
+
+// Rename a file with POSIX semantics (Windows 10 1607, NTFS): the
+// target is replaced even while another program holds it open with
+// FILE_SHARE_DELETE, where MoveFileExW gets ERROR_ACCESS_DENIED. Takes
+// files only: a directory would also replace an empty directory, which
+// MoveFileExW refuses. Returns 0 if not done, for MoveFileExW to try,
+// so that older systems and file systems keep its behaviour and errors.
+static b32 posixrename(Os *os, Arena scratch, Str16 from, Str16 to)
+{
+    if (!os->setfileinfo) return 0;
+    // An absolute Win32 path in the NT form NtSetInformationFile takes
+    c16 const *s = to.data;
+    Str16 tail = to;
+    Str16 head = {};
+    if (to.len>=4 && s[0]=='\\' && s[1]=='\\' && (s[2]=='?' || s[2]=='.') && s[3]=='\\') {
+        tail = {to.data+4, to.len-4};
+        head = {(c16 *)u"\\??\\", 4};
+    } else if (to.len>=2 && s[0]=='\\' && s[1]=='\\') {
+        tail = {to.data+2, to.len-2};
+        head = {(c16 *)u"\\??\\UNC\\", 8};
+    } else if (to.len>=3 && s[1]==':' && s[2]=='\\') {
+        head = {(c16 *)u"\\??\\", 4};
+    } else {
+        return 0;
+    }
+
+    enum {
+        DELETE_ACCESS = 0x10000, SYNCHRONIZE_ACCESS = 0x100000,
+        FileRenameInfoEx = 22,
+        RENAME_REPLACE_IF_EXISTS = 1, RENAME_POSIX_SEMANTICS = 2,
+    };
+    struct RenameInfo {
+        u32 flags;
+        uz  root;
+        u32 len;   // bytes
+        c16 name[1];
+    };
+    iz    nlen = head.len + tail.len;
+    iz    size = (iz)__builtin_offsetof(RenameInfo, name) + (nlen+1)*(iz)sizeof(c16);
+    RenameInfo *ri = (RenameInfo *)allocraw<u64>(&scratch, (size+7)/8);
+    ri->flags = RENAME_REPLACE_IF_EXISTS | RENAME_POSIX_SEMANTICS;
+    ri->root  = 0;
+    ri->len   = (u32)(nlen * (iz)sizeof(c16));
+    copybytes((u8 *)ri->name, (u8 *)head.data, head.len*(iz)sizeof(c16));
+    copybytes((u8 *)(ri->name+head.len), (u8 *)tail.data, tail.len*(iz)sizeof(c16));
+    ri->name[nlen] = 0;
+
+    // No FILE_FLAG_BACKUP_SEMANTICS: a directory fails to open
+    uz h = CreateFileW(from.data, DELETE_ACCESS|SYNCHRONIZE_ACCESS, FILE_SHARE_ALL,
+                       0, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, 0);
+    if (h == BADHANDLE) return 0;
+    b32 ok = os->setfileinfo(h, FileRenameInfoEx, ri, (i32)size);
+    CloseHandle(h);
+    return ok;
+}
+
 static i32 plt_rename(Os *os, Arena scratch, Str from, Str to)
 {
     flushw(os);
     enum { MOVEFILE_REPLACE_EXISTING = 1 };
     Str16 f = widepath(&scratch, from);
     Str16 t = widepath(&scratch, to);
+    if (posixrename(os, scratch, f, t)) return 0;
     return MoveFileExW(f.data, t.data, MOVEFILE_REPLACE_EXISTING) ? 0 : errnum(GetLastError());
 }
 
@@ -3263,6 +3408,13 @@ static Opened plt_open(Os *os, Arena scratch, Str path, i32 flags, i32 mode)
         w = widepath(&scratch, path);
     }
 
+    if (os->hidden>0 && (path=="/dev/tty" || equalfold(dev, "CON") ||
+                         equalfold(dev, "CONIN$") || equalfold(dev, "CONOUT$"))) {
+        // The hidden console is no terminal: none, as before it
+        r.err = errnum(ERROR_INVALID_HANDLE);
+        return r;
+    }
+
     uz h = CreateFileW(w.data, access, FILE_SHARE_ALL, 0, disp, attr, 0);
     if (h == INVALID_HANDLE_VALUE) {
         i32 code = GetLastError();
@@ -3292,6 +3444,12 @@ static Opened plt_open(Os *os, Arena scratch, Str path, i32 flags, i32 mode)
         }
     }
     track(os, h);
+    // Only read ahead after a seek has established a disk position.
+    // Inherited handles and the host's handles must stay exact.
+    if (!LIBMODE && (flags & OF_READ) && !(flags & OF_WRITE)) {
+        os->rfile = h;
+        os->rend = -1;
+    }
     r.h = h;
     return r;
 }
@@ -3303,6 +3461,9 @@ static Opened plt_open(Os *os, Arena scratch, Str path, i32 flags, i32 mode)
 static i32 plt_close(Os *os, Handle h)
 {
     flushw(os);
+    uz *slot = diskslot(os, h);
+    if (*slot==h) *slot = 0;
+    if (h==os->rfile) os->rfile = 0;
     if (h == BADHANDLE) return 0;
     i32 err = h==os->werrh ? E_IO : 0;
     if (err) os->werrh = 0;  // the handle value may come back
@@ -3318,6 +3479,7 @@ static i32 plt_close(Os *os, Handle h)
 static Handle plt_dup(Os *os, Handle h)
 {
     flushw(os);
+    if (h==os->rfile) os->rfile = 0;
     // BADHANDLE, which a File gets when the shell could not open one
     // for it, is also the pseudo-handle for this process, which
     // DuplicateHandle would gladly duplicate
@@ -3459,12 +3621,20 @@ static NamedPipe plt_namedpipe(Os *os, Arena *a, Str name, i32 how)
 
 static i64 plt_seek(Os *os, Handle h, i64 off, i32 whence)
 {
+    // read seeks back over the unused tail of each block. Move only
+    // the cursor while the target is still in the window.
+    if (os->rlen && h==os->rfile && whence==1 && off>=-os->roff && off<=os->rlen-os->roff) {
+        os->roff += (i32)off;
+        return os->rend - (os->rlen-os->roff);
+    }
     flushw(os);
     i64 pos = 0;
-    if (lookup(os, h) || GetFileType(h)!=FILE_TYPE_DISK) {
+    if (lookup(os, h) || filetype(os, h)!=FILE_TYPE_DISK) {
         return -1;
     }
-    return SetFilePointerEx(h, off, &pos, whence) ? pos : -1;
+    if (!SetFilePointerEx(h, off, &pos, whence)) return -1;
+    if (h==os->rfile) os->rend = whence==1 ? pos : -1;
+    return pos;
 }
 
 static Stat fromattrs(u32 attr, Filetime mtime, Filetime atime, i64 size)
@@ -3524,9 +3694,10 @@ static Str plt_readlink(Os *os, Arena *, Str)
     return {};
 }
 
-static Stat plt_stat(Os *os, Arena scratch, Str path, b32 follow)
+static Stat plt_stat(Os *os, Arena scratch, Str path, i32 options)
 {
     flushw(os);
+    b32 follow = options & 1;
     Stat r = {};
 
     // A trailing slash demands a directory.
@@ -3539,6 +3710,55 @@ static Stat plt_stat(Os *os, Arena scratch, Str path, b32 follow)
 
     Str16 w     = widepath(&scratch, path);
     b32   exe   = hassuffix(path, ".exe");
+    // Without opening the file, at a sixth of the cost where a virus
+    // scanner looks at each open: what does not exist, directories, and
+    // files whose contents do not matter. Like GetFileAttributesExW
+    // below it describes a reparse point itself, not its target. Leave
+    // links, devices and unusual errors to the handle path.
+    if (os->statbyname && hasdrive(path)) {
+        FileStatBasic sb;
+        enum { FileStatBasicByNameInfo = 3, FILE_DEVICE_DISK = 7 };
+        if (os->statbyname(w.data, FileStatBasicByNameInfo, &sb, sizeof(sb))) {
+            b32 dir  = !!(sb.attr & FILE_ATTRIBUTE_DIRECTORY);
+            b32 link = !!(sb.attr & FILE_ATTRIBUTE_REPARSE_POINT);
+            if (!link && dironly && !dir) {
+                r.err = E_NOTDIR;
+                return r;
+            }
+            if (!link && sb.devtype==FILE_DEVICE_DISK && (dir || exe || (options & ST_NOEXEC))) {
+                r = fromattrs(sb.attr, sb.mtime, sb.atime, sb.size);
+                r.nlink = (i32)sb.nlink;
+                r.dev   = (u32)sb.volume;
+                r.ino   = (i64)sb.index;
+                r.mode |= !dir && exe && !(options & ST_NOEXEC) ? 0111 : 0;
+                return r;
+            }
+        } else {
+            i32 code = GetLastError();
+            if (notfound(code)) {
+                r.err = errnum(code);
+                return r;
+            }
+        }
+    } else if ((options & ST_NOEXEC) && hasdrive(path)) {
+        FileAttributes fa;
+        if (GetFileAttributesExW(w.data, GetFileExInfoStandard, &fa)) {
+            if (!(fa.attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                i64 size = (i64)((u64)fa.sizehi<<32 | fa.sizelo);
+                if (dironly && !(fa.attr & FILE_ATTRIBUTE_DIRECTORY)) {
+                    r.err = E_NOTDIR;
+                    return r;
+                }
+                return fromattrs(fa.attr, fa.mtime, fa.atime, size);
+            }
+        } else {
+            i32 code = GetLastError();
+            if (notfound(code)) {
+                r.err = errnum(code);
+                return r;
+            }
+        }
+    }
     i32   flags = FILE_FLAG_BACKUP_SEMANTICS;
     flags |= follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT;
 
@@ -3629,6 +3849,26 @@ static void ttyabandon(Os *os)
     if (os->ttypaste) writeall(os->ttyout, (u8 *)"\x1b[?2004l", 8);
     SetConsoleMode(os->ttyin, os->ttyinmode);
     SetConsoleMode(os->ttyout, os->ttyoutmode);
+}
+
+// Put the consoles of the standard outputs in VT mode (Windows 10), so
+// that escapes in the shell's output and its children's are the
+// console's own, not vtcon's emulation, as Windows Terminal already
+// has it. A console that refuses (XP, 7, a legacy console) stays as it
+// was, and the shell's writes keep going through vtcon. The mode stays
+// on at exit, as cmd.exe leaves it: a program that outlives the shell,
+// or another shell on the console, may still be writing escapes, and
+// a shell of ours asks only once whether its console takes them
+// (fileistty). The executable only: a library host owns its console.
+static void convt(uz const *hs, i32 n)
+{
+    for (i32 i = 0; i < n; i++) {
+        i32 mode = 0;
+        if (hs[i]==BADHANDLE || !GetConsoleMode(hs[i], &mode) || (mode & CM_VT_OUTPUT)) {
+            continue;
+        }
+        SetConsoleMode(hs[i], mode | CM_PROCESSED_OUTPUT | CM_WRAP_AT_EOL | CM_VT_OUTPUT);
+    }
 }
 
 static Tty plt_tty(Os *os, Handle in, Handle out, i32 how)
@@ -3888,6 +4128,28 @@ static Dirent *plt_list(Os *os, Arena *a, Str dir, i32 *err)
     return head;
 }
 
+static Str plt_casename(Os *os, Arena *a, Str dir, Str name)
+{
+    for (iz i = 0; i < name.len; i++) {
+        u8 c = name[i];  // a pattern would match some other name
+        if (c=='*' || c=='?' || c=='<' || c=='>' || c=='"') return {};
+    }
+    flushw(os);
+    Arena tmp  = *a;
+    Str   sep  = dir.len && dir[dir.len-1]=='/' ? Str() : Str("/");
+    Str16 w    = widepath(&tmp, concat3(&tmp, dir, sep, name));
+    FindData fd = {};
+    uz h = FindFirstFileExW(w.data, FindExInfoBasic, &fd, FindExSearchNameMatch,
+                            0, 0);
+    if (h == INVALID_HANDLE_VALUE) return {};  // or before Windows 7
+    FindClose(h);
+    iz len = 0;
+    for (; len<countof(fd.name) && fd.name[len]; len++) {}
+    Str found = fromwide(a, fd.name, len);
+    // A short (8.3) name finds its long one, which is not what was asked
+    return found.len==name.len && equalfold(found, name) ? found : Str{};
+}
+
 // Look up a variable in a "NAME=value" list, case-insensitively.
 static Str envget(Str *env, iz nenv, Str name)
 {
@@ -3996,7 +4258,6 @@ static Spawned libstartproc(Os *os, Arena scratch, Spawn *s, Str16 app,
 
     // The CRT blob, its handles patched inside the lock
     Str blob  = {};
-    i32 width = sizeof(void *)==4 ? 4 : slot;
     if (top > 3) {
         CrtFd *c = alloc<CrtFd>(&scratch, top);
         for (i32 fd = 3; fd < top; fd++) {
@@ -4007,7 +4268,7 @@ static Spawned libstartproc(Os *os, Arena scratch, Spawn *s, Str16 app,
             c[fd].flags  = CRTFD_OPEN | (type==FILE_TYPE_PIPE ? CRTFD_PIPE : 0) |
                            (type==FILE_TYPE_CHAR ? CRTFD_DEV : 0);
         }
-        blob = encodecrtfds(&scratch, c, top, width);
+        blob = encodecrtfds(&scratch, c, top, slot);
     }
     iz nblob = 0;
     for (i32 b = 0; b<4 && blob.len; b++) nblob |= (iz)blob[b] << (8*b);
@@ -4052,8 +4313,8 @@ static Spawned libstartproc(Os *os, Arena scratch, Spawn *s, Str16 app,
         if (fd>=3 && fd<nblob) {
             u64 h = dups[fd] ? (u64)dups[fd] : (u64)-1;
             if (!dups[fd]) blob[4+fd] = 0;
-            for (i32 b = 0; b < width; b++) {
-                blob[4 + nblob + fd*width + b] = (u8)(h >> (8*b));
+            for (i32 b = 0; b < slot; b++) {
+                blob[4 + nblob + fd*slot + b] = (u8)(h >> (8*b));
             }
         }
     }
@@ -4143,8 +4404,68 @@ static Spawned libstartproc(Os *os, Arena scratch, Spawn *s, Str16 app,
     return r;
 }
 
+static void *dynamic(c16 const *, char const *);
+
+// A handle for a Cygwin program in place of h, a file opened to append.
+// Such a handle lacks FILE_WRITE_DATA, and Cygwin, which gets no open
+// flags from a parent that is not Cygwin, then opens the descriptor for
+// reading: every write fails with EBADF. This one can write anywhere and
+// stands at the end, where the program goes on. Null if h is no such
+// file, or before Vista.
+static uz writable(Os *os, uz h)
+{
+    enum { FILE_READ_DATA = 1, FILE_WRITE_DATA = 2 };
+    IoStatusBlock iosb = {};
+    u32 access = 0;
+    if (filetype(os, h)!=FILE_TYPE_DISK || !os->queryfile ||
+            os->queryfile(h, &iosb, &access, sizeof(access), 8) ||
+            !(access & FILE_APPEND_DATA) || (access & FILE_WRITE_DATA)) {
+        return 0;
+    }
+    typedef uz __stdcall ReOpen(uz, i32, i32, i32);
+    ReOpen *reopen = (ReOpen *)dynamic(u"kernel32.dll", "ReOpenFile");
+    i32 mode = GENERIC_WRITE | (access&FILE_READ_DATA ? GENERIC_READ : 0);
+    uz  w    = reopen ? reopen(h, mode, FILE_SHARE_ALL, 0) : INVALID_HANDLE_VALUE;
+    if (w == INVALID_HANDLE_VALUE) return 0;
+    i64 end = 0;
+    SetFilePointerEx(w, 0, &end, 2);
+    SetHandleInformation(w, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    return w;
+}
+
+// Control events on the hidden console, which come from a program there
+// (GenerateConsoleCtrlEvent), are the other programs' affair.
+static b32 __stdcall hushctrl(u32 type)
+{
+    return type < 2;  // Ctrl-C and Ctrl-Break
+}
+
+// Give a shell that started without a console one without a window, for
+// its programs to share. With CREATE_NO_WINDOW each would get its own,
+// and a conhost.exe to go with it, which takes twice as long to start as
+// a small program does. Windows 11 24H2 has the call; before that it is
+// CREATE_NO_WINDOW as ever.
+static void hideconsole(Os *os)
+{
+    struct { i32 mode; b32 useshow; c16 show; } options = {};
+    enum { ALLOC_CONSOLE_MODE_NO_WINDOW = 2, ALLOC_CONSOLE_RESULT_NEW_CONSOLE = 1 };
+    typedef i32 __stdcall Alloc(void *, i32 *);
+    Alloc *alloc = (Alloc *)dynamic(u"kernel32.dll", "AllocConsoleWithOptions");
+    os->hidden = -1;
+    if (!alloc || !os->cancelsync) return;  // also not for UNABASHED_XPIO
+    i32 result   = 0;
+    options.mode = ALLOC_CONSOLE_MODE_NO_WINDOW;
+    if (alloc(&options, &result)<0 || result!=ALLOC_CONSOLE_RESULT_NEW_CONSOLE) return;
+    // It starts with no handlers but the default, which ends the shell
+    SetConsoleCtrlHandler((void *)hushctrl, 1);
+    os->hidden = 1;
+}
+
 static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
 {
+    for (iz i = 0; os->rfile && i<s->nfds; i++) {
+        if (s->fds[i].h==os->rfile) os->rfile = 0;
+    }
     Spawned r = {};
     r.proc = BADHANDLE;
 
@@ -4207,6 +4528,16 @@ static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
         r = libstartproc(os, scratch, s, app, line, wenv, cwd);
         return r;  // the same object every return names
     }
+    // A builtin-only shell needs neither the console query nor the
+    // job completion port. Do both once, before creating any children.
+    if (!os->spawnready) {
+        i32 conpid = 0;
+        os->noconsole = !GetConsoleProcessList(&conpid, 1);
+        if (os->lateattach) setupjobs(os);
+        os->spawnready = 1;
+    }
+    b32 detach = os->noconsole && s->detach && !self;
+    if (os->noconsole && !detach && !os->hidden) hideconsole(os);
 
     // Inheritable duplicates of the child's descriptors, closed right
     // after creation: 0-2 as the standard handles, and with crtslot the
@@ -4225,10 +4556,21 @@ static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
     uz    *dups  = alloc<uz>(&scratch, top);  // 0: none
     Wobj **objs  = alloc<Wobj *>(&scratch, top);
     b32   *viaip = alloc<b32>(&scratch, top);
+    uz    *ends  = alloc<uz>(&scratch, s->nfds);  // from writable, in dups
     for (iz i = 0; i < s->nfds; i++) {
         i32 fd = s->fds[i].fd;
         uz  h  = s->fds[i].h;
         if (fd<0 || fd>=top || h==BADHANDLE || dups[fd]) continue;
+        // Descriptors that share a file share its position
+        for (iz k = 0; k<i && !ends[i]; k++) {
+            ends[i] = s->fds[k].h==s->fds[i].h ? ends[k] : 0;
+        }
+        if (ends[i]) {
+            DuplicateHandle(cur, ends[i], cur, dups+fd, 0, 1, DUPLICATE_SAME_ACCESS);
+            continue;
+        }
+        dups[fd] = ends[i] = s->cygwin ? writable(os, h) : 0;
+        if (dups[fd]) continue;
         h = lend(os, h, objs+fd, viaip+fd);
         if (!DuplicateHandle(cur, h, cur, dups+fd, 0, 1, DUPLICATE_SAME_ACCESS)) {
             dups[fd] = 0;
@@ -4244,11 +4586,7 @@ static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
             c[fd].flags  = CRTFD_OPEN | (type==FILE_TYPE_PIPE ? CRTFD_PIPE : 0) |
                            (type==FILE_TYPE_CHAR ? CRTFD_DEV : 0);
         }
-        // A 32-bit parent always writes 4-byte slots: for a 64-bit
-        // child WOW64 widens them itself (zero-extended), and would
-        // widen 8-byte slots again (observed on Windows 11)
-        i32 width = sizeof(void *)==4 ? 4 : slot;
-        blob = encodecrtfds(&scratch, c, top, width);
+        blob = encodecrtfds(&scratch, c, top, slot);
     }
 
     // A closed descriptor is INVALID_HANDLE_VALUE, not null: a program
@@ -4275,7 +4613,11 @@ static Spawned startproc(Os *os, Arena scratch, Spawn *s, b32 exec, uz *job)
     b32 bgjob = os->lateattach && noint && !exec && !self;
     uz  ejob  = 0;  // exec's job before Windows 8
     i32 flags = CREATE_UNICODE_ENVIRONMENT;
-    flags |= os->noconsole ? CREATE_NO_WINDOW : 0;
+    if (detach) {
+        flags |= DETACHED_PROCESS;
+    } else if (os->noconsole && os->hidden<0) {
+        flags |= CREATE_NO_WINDOW;
+    }
     if (exec && !os->lateattach) {
         JobLimits own  = {};
         i32       info = JobObjectExtendedLimitInformation;
@@ -4577,10 +4919,18 @@ static LevelSig plt_levelsig(Os *os)
     return r;
 }
 
+// Most polls have nothing to take. A signal posted after an empty
+// load stays pending for the next poll, as with an empty exchange.
+static u64 takesignals(u64 *bits)
+{
+    if (!__atomic_load_n(bits, __ATOMIC_SEQ_CST)) return 0;
+    return __atomic_exchange_n(bits, (u64)0, __ATOMIC_SEQ_CST);
+}
+
 static u64 plt_sigpending(Os *os)
 {
-    u64 r = __atomic_exchange_n(&os->sigown, (u64)0, __ATOMIC_SEQ_CST);
-    if (os->chan) r |= __atomic_exchange_n(&os->chan->own, (u64)0, __ATOMIC_SEQ_CST);
+    u64 r = takesignals(&os->sigown);
+    if (os->chan) r |= takesignals(&os->chan->own);
     return r;
 }
 
@@ -4589,7 +4939,7 @@ static u64 plt_sigpending(Os *os)
 // unseen rule in os_spawn).
 static u64 plt_siggroup(Os *os)
 {
-    u64 r = __atomic_exchange_n(&os->siggrp, (u64)0, __ATOMIC_SEQ_CST);
+    u64 r = takesignals(&os->siggrp);
     os->nctrlseen  = __atomic_load_n(&os->nctrl, __ATOMIC_SEQ_CST);
     os->nbreakseen = __atomic_load_n(&os->nbreak, __ATOMIC_SEQ_CST);
     return r;
@@ -5031,7 +5381,10 @@ static void *dynamic(c16 const *dll, char const *name)
 // code paths for its I/O, as if CancelSynchronousIo were missing.
 static void xpio(Os *os, Str *env, iz nenv)
 {
-    if (envget(env, nenv, "unabashed_xpio").data) os->cancelsync = 0;
+    if (envget(env, nenv, "unabashed_xpio").data) {
+        os->cancelsync = 0;
+        os->statbyname = 0;
+    }
 }
 
 static Str fromwidez(Arena *a, c16 *s)
@@ -5091,27 +5444,21 @@ static void dynamics(Os *os)
 {
     os->now = GetSystemTimeAsFileTime;
     os->queryfile = (NtQueryInformationFileFn)dynamic(u"ntdll.dll", "NtQueryInformationFile");
+    os->statbyname = (GetFileInformationByNameFn)dynamic(u"kernelbase.dll", "GetFileInformationByName");
     void *precise = dynamic(u"kernel32.dll", "GetSystemTimePreciseAsFileTime");
     if (precise) {
         os->now = (void (__stdcall *)(Filetime *))precise;  // Windows 8
         os->lateattach = 1;
     }
     os->queryproc = (NtQueryInformationProcessFn)dynamic(u"ntdll.dll", "NtQueryInformationProcess");
-    os->iswow64 = (b32 (__stdcall *)(uz, b32 *))dynamic(u"kernel32.dll", "IsWow64Process");
-    b32 wow64 = 0;
-    if (sizeof(uz)==4 && os->iswow64 && os->iswow64(GetCurrentProcess(), &wow64) && wow64) {
-        os->queryproc64 = (NtQueryInformationProcessFn)dynamic(u"ntdll.dll", "NtWow64QueryInformationProcess64");
-        os->read64      = (NtWow64ReadFn)dynamic(u"ntdll.dll", "NtWow64ReadVirtualMemory64");
-        if (!os->queryproc64 || !os->read64) os->queryproc64 = 0;
-    }
     os->xp = !dynamic(u"kernel32.dll", "GetTickCount64");  // Vista
-    i32 conpid = 0;
-    os->noconsole = !GetConsoleProcessList(&conpid, 1);
     i64 freq = 0;
     QueryPerformanceFrequency(&freq);
     os->freq       = freq;
     os->youngticks = freq / 10;
     os->cancelsync = (b32 (__stdcall *)(uz))dynamic(u"kernel32.dll", "CancelSynchronousIo");
+    os->setfileinfo = (b32 (__stdcall *)(uz, i32, void *, i32))
+        dynamic(u"kernel32.dll", "SetFileInformationByHandle");
     if constexpr (LIBMODE) {
         os->nestedjobs = !!precise;
         os->attrinit   = (b32 (__stdcall *)(void *, i32, i32, iz *))
@@ -5227,5 +5574,8 @@ static constexpr OsVtable pltvtable = {
     .ready      = plt_ready,
     .monotime   = plt_monotime,
     .access     = plt_access,
+    .mkdir      = plt_mkdir,
+    .utime      = plt_utime,
+    .casename   = plt_casename,
 };
 

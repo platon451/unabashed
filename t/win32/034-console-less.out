@@ -1,0 +1,36 @@
+== programs
+first 0
+second 0
+set 0
+shared as expected 0
+== no terminal
+before: read 1
+before: write 1
+before: CONIN$ 1
+before: stdin 1
+after: read 1
+after: write 1
+after: CONIN$ 1
+after: stdin 1
+/bin/unabashed: line 11: /dev/tty: Bad file descriptor
+== Ctrl-C
+status 0
+still here 0
+no trap 0
+== kinds
+background 0
+wait 0
+ran 0
+nested 0
+pipe 0 0 0
+exec: argument
+exec: argument
+== busybox applets
+text
+cat 0
+text
+cat: read error: Bad file descriptor
+closed 1
+text
+xargs 0
+status 0

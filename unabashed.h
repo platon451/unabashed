@@ -6,7 +6,7 @@
 // command substitutions) runs inside the run. When the run ends,
 // whatever it started has ended too. See notes/library.md.
 //
-// Build: the platform's libunabashed_*.cpp (linux, darwin, win32) is a
+// Build: libunabashed_win32.cpp for Windows x64 is a
 // single translation unit, compiled with a C++20 compiler as an object
 // to link into a C or C++ host (its header has the command). It exports
 // only ub_*.
@@ -14,6 +14,10 @@
 // This is free and unencumbered software released into the public domain.
 #ifndef UNABASHED_H
 #define UNABASHED_H
+
+#if defined(_WIN32) && !defined(__x86_64__) && !defined(_M_X64)
+#error libunabashed requires Windows x64
+#endif
 
 #include <stddef.h>
 #include <stdint.h>
@@ -165,10 +169,9 @@ typedef struct {
     // Windows: an unabashed executable, for $BASH, $SHELL and sh or
     // bash scripts; 0: none, and such scripts run in-process
     char const *self;
-    ptrdiff_t   reserve;  // address space per arena; 0: 1<<34, or 1<<26 on 32-bit
-    ptrdiff_t   stack;    // the shell fiber; 0: 16 MiB, or 8 MiB on 32-bit
-    ptrdiff_t   memlimit; // committed bytes per run; 0: min(1 GiB, RAM/4),
-                          // 256 MiB on 32-bit; negative: no limit
+    ptrdiff_t   reserve;  // address space per arena; 0: 16 GiB
+    ptrdiff_t   stack;    // the shell fiber; 0: 16 MiB
+    ptrdiff_t   memlimit; // committed bytes per run; 0: min(1 GiB, RAM/4); negative: no limit
     int         fds;      // descriptors per run; 0: min(256, RLIMIT_NOFILE/4),
                           // 256 on Windows
     int         flags;    // UB_SHARECONSOLE, UB_SYSROOT, UB_TERMINAL, UB_LOUD

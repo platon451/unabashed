@@ -1,4 +1,16 @@
-# unabashed: a faithful bash 5.3 clone for w64devkit
+# unabashed: performance plan
+
+## Performance
+
+The main objective is to improve `bash.exe` performance, especially startup,
+short commands and script throughput, while preserving GNU Bash 5.3 behavior
+and MSYS path handling. Use [perf.md](perf.md) for optimization ideas,
+measurements and implementation status. Measure changes against a baseline
+and verify correctness using the procedures in `AGENTS.md`.
+
+The context, architecture and testing sections below are historical design
+material, not current milestones or implementation instructions. Consult the
+milestone notes, current source and runners before acting on older proposals.
 
 ## Context
 
@@ -28,7 +40,7 @@ It must beat bash on speed by design (no fork, arena reset per command) and incl
 **Environment facts:**
 - WSL Debian 13 has bash 5.2.37, gcc, AFL++ and docker. bash 5.3 must be built from the tarball to serve as the oracle.
 - Git Bash on this host is 5.3.15 (cygwin) and is the oracle for MSYS behaviour only.
-- w64devkit has x86_64 and i686 g++. The XP laptop is reachable over ssh.
+- Use x86_64 w64devkit for the Windows build.
 - The repo is empty apart from `bash-5.3.tar.gz`.
 
 Research and design reports (about 440 KB, our own summaries with bash source line references) are in `C:\Users\wellons\AppData\Local\Temp\claude\C--Users-wellons-src-unabashed\49667c1f-f31a-4608-a8d2-7135244c0f96\scratchpad\research\*.md` and `...\scratchpad\design\*.md`. **The first step copies them into `notes/` in the repo**, because the scratchpad is per-session. Later work reads them from there:
@@ -62,7 +74,7 @@ Research and design reports (about 440 KB, our own summaries with bash source li
   - One command each, for example `g++ -std=c++20 -nostartfiles -o bash.exe main_win32.cpp` and `g++ -std=c++20 -o bash main_linux.cpp`.
   - Debug: `-g3 -fsanitize=undefined -fsanitize-trap`.
   - A CMakeLists.txt is for convenience only (it replaced a Makefile).
-  - The i686 build must import no CRT or toolchain DLLs and must have PE subsystem version 5.01 or lower.
+  - The x64 executable must import no CRT or toolchain DLLs.
 
 ### 2. Execution model (no fork for shell code)
 - **Kinds of vproc.** A vproc is a virtual process: it owns a `Shell` state, a `Fdtab`, arenas and an escape point. Shell code runs in one of four ways:
@@ -144,8 +156,7 @@ Research and design reports (about 440 KB, our own summaries with bash source li
   - Readers that keep zero-copy views while running code (word expansion, arithmetic) **hold** the store. A buffer freed while any holder is on the stack goes, intact, on a **deferred** list, released when the last holder lets go. This keeps `${x:(x=5)}` and a value that assigns itself valid; with no holder a free takes effect at once, so loops stay flat at any depth. A synchronous subshell starts unheld with its own list; a site that carries on after an escape puts back the count its escape point saved (`Escape.hold`, via `escresume`); the outermost catch sites (the shell's top, a background child's, a vproc's) set it back to zero before an EXIT trap runs; until then the count is only too high, which defers frees. Code run inside a holder in the current shell (a `${ ...; }` funsub) defers until it ends.
   - Shared AST nodes never point into transient memory. Node caches (compiled pattern, arithmetic text cache, re-parsed comsub) use fixed slots or per-vproc side tables reset together with scratch.
 - **Reservations** (reserve, then commit lazily):
-  - 64-bit: store 16 GiB, scratch 4 GiB.
-  - 32-bit XP (large-address-aware): store 256 MiB, scratch 128 MiB, about 16 MiB per pooled vproc.
+  - Windows x64: 16 GiB per full-size arena.
   - Test and fuzz builds use small arenas so the OOM paths are reachable.
   - On OOM the vproc prints bash's xmalloc message and exits 2.
 - **Deep recursion:** a stack-left check emulates bash's outcome: "Segmentation fault", status 139.
@@ -225,8 +236,9 @@ Research and design reports (about 440 KB, our own summaries with bash source li
   - Startup files: `<sysdrive>/etc/profile`, `<exe>/../etc/profile`, `~/.profile`, with no chdir on login.
   - The `cmd //c` hack is kept.
   - Busybox applets are preferred: busybox.exe is spawned directly with argv[0] set, bypassing the alias stubs, and `BB_OVERRIDE_APPLETS` is honoured. Hot NOFORK applets may later run in-process.
-  - VT output mode is enabled at startup.
 - **Both modes:**
+  - The executable enables VT output mode at startup on the consoles of stdout and stderr (`convt`, src/win32.cpp; not in background images or the library) and leaves it on at exit, since programs that outlive the shell may still write escapes. A console that refuses (XP, 7) keeps `vtcon`.
+  - `os_rename` replaces a file with POSIX semantics where the system supports it (Windows 10 1607+, NTFS), so a target held open with FILE_SHARE_DELETE is replaced; otherwise, and for directories, MoveFileExW. Windows 11's DeleteFileW already deletes with POSIX semantics.
   - Inputs `C:/`, `C:\` and `//srv/share` are accepted.
   - CRLF is tolerated: in msys mode as above, in native mode as busybox does it.
   - `2>nul` is the device.
@@ -287,28 +299,6 @@ Research and design reports (about 440 KB, our own summaries with bash source li
   - Gates use vos instruction counts.
 
 
-## Milestones (each ends runnable, with exit criteria)
-
-Open issues are tracked in `notes/issues.md`, each assigned to a
-milestone. Every milestone's exit criteria include: each item assigned
-to it is fixed, or moved to a later milestone with a reason.
-
-| | Deliverable | Exit criteria |
-|---|---|---|
-| **M0** Foundation | `git init`; copy reports to `notes/`; base, Mem, API table; the 4 layers plus oracle stub; fibers on all layers; vos skeleton; `Dockerfile.bash53` and `tools/record`; sandbox runner; `-c 'echo hi; exit 3'` | x64 and i686 cross-builds; no CRT imports; PE 5.01; runs on XP; fiber ping-pong on every layer |
-| **M1** Parser and printer | full grammar, heredocs, aliases, comsub/funsub parse and reprint, alias-in-comsub rules, syntax-error text, canonical `declare -f` printing | parse fuzzer reaches the fixed point with no crashes in 24 h; recorded goldens match |
-| **M2** Sequential interpreter | store and journal; expansions; arithmetic; compound commands; functions and locals; virtual fds; synchronous `( )` and `$( )`; `[[ ]]` without `=~`; synchronous externals with the minimal native path layer; P0 builtins; `set -eux`; LINENO; message parity; CRLF | run-minimal passes on the vos; 1e7-iteration loops keep RSS flat; B1, B2, B7, B9, B10 beat bash |
-| **M3a** Concurrency | scheduler and fibers; Pipes; launcher fibers; procsub; heredocs; capture materialization; PIPESTATUS, pipefail, lastpipe; traps and SIGPIPE; POSIX I/O rules; fork-on-exec; interim fiber `&`, wait and coproc | category a green on the vos; chaos and isolate fuzzers clean; B8, B12 ≥10x bash |
-| **M3b** Win32 I/O | helpers and the File state machine; Peek-exact reads; RegisterWait; wake queue; Ctrl-C with the cooperative rule | sandbox integration tests pass; `f \| while read` plus Ctrl-C works in conhost and on XP |
-| **M4** Data and matching | arrays, assoc, namerefs, ERE, glob/extglob/globstar/GLOBSORT, printf floats, read/mapfile/getopts, `declare -p`, shopt/set lists | category b green; regex and glob differential fuzzing clean; B3–B6, B11, B13 beat bash |
-| **M5a** Windows paths and spawning | everything in §6; quoting by target kind; PATH cache; persona from argv[0]; startup files | Git Bash differential corpus green; trial w64devkit `sh.exe` builds autoconf projects and runs make; agent batch: shell's own time ≥5x lower than Git Bash's (m5a.md); configure workload vs busybox sh |
-| **M5b** Real background processes | copier image; self-spawn `&` and coproc; `os_fork`; signal channel (named section bitmask plus event); real-pid kill, wait and jobs | category c in the container; image fuzzer clean; `sh -c 'server &'` returns immediately |
-| **M6** Editor 1 | terminal layer, redisplay, full emacs keymap, kill ring, undo, isearch, history with `!`/fc, completion (columns, query, pager), inputrc basics, prompts, bracketed paste | vterm goldens; ptyrun differentials; winctl end to end on Win11 and XP; editor fuzzer clean |
-| **M7** Job control and fidelity | POSIX job control (shell parts of foreground jobs on fibers under `set -m`), POSIX mode, invocation, DEBUG/ERR/RETURN and extdebug, dirstack, select, ulimit, remaining builtins, original help text, rbash | category d and e pass list frozen in the manifest |
-| **M8** Performance and editor 2 | read-ahead pump, coalescing output to regular files, binding cache, copy-on-first-write fibers, 32-bit tuning; vi mode, bind, inputrc conditionals and macros, complete/compgen/compopt, bash-completion compatibility | every benchmark beats bash 5.3, Git Bash and busybox sh; the bash-completion sourcing benchmark beats bash |
-| **M9** w64devkit | Dockerfile build, bash/sh/ash/lash names, `w64devkit.c` launches the new shell, original man page, x64 and x86 releases | w64devkit runs entirely on unabashed; busybox `ash` removed from the alias list |
-
-
 ## Decisions taken without asking (recommendations from the design panel)
 - `&` and coproc become real processes from M5b; they are fibers in the interim.
 - Windows job control covers jobs, wait, kill and fg of running jobs. Ctrl-Z is deferred.
@@ -325,7 +315,6 @@ to it is fixed, or moved to a later milestone with a reason.
 - `bench/run`: comparison tables on Linux and Windows.
 - Release checks:
   - `objdump -p` / `peports` show no CRT or toolchain DLL imports;
-  - the i686 build runs on the XP laptop;
-  - interactive use is driven through `winctl` on Win11 conhost, Windows Terminal and XP;
+  - interactive use is driven through `winctl` on Win11 conhost and Windows Terminal;
   - a w64devkit build with `sh.exe` replaced runs real `make` and configure projects;
   - Claude Code's Bash tool works with `CLAUDE_CODE_GIT_BASH_PATH` pointing at `bash.exe`.

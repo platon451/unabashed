@@ -657,7 +657,7 @@ static i32 b_source(Shell *sh, Str *args, iz nargs, Arena scratch)
         for (Str rest = g.value; g.set;) {
             Cut c = cut(rest, listsep(sh));
             Str cand = joinpath(&scratch, c.head.len ? c.head : Str("."), file);
-            Stat st = pathstat(sh, scratch, cand, 1|W_SOURCE);
+            Stat st = pathstat(sh, scratch, cand, 1|W_SOURCE|ST_NOEXEC);
             if (!st.err && st.type==FT_FILE) {
                 path  = cand;
                 found = 1;
@@ -682,7 +682,7 @@ static i32 b_source(Shell *sh, Str *args, iz nargs, Arena scratch)
         // sourcepath, which then searches nothing
         return sourcenotfound(sh, scratch, name, file, cmd);
     }
-    Stat st = pathstat(sh, scratch, path, 1|W_SOURCE);
+    Stat st = pathstat(sh, scratch, path, 1|W_SOURCE|ST_NOEXEC);
     if (!st.err && st.type==FT_DIR) {
         Str msg = concat(&scratch, file, ": is a directory");
         builtinerror(sh, scratch, name, msg);
@@ -868,7 +868,7 @@ static void printdecl(Shell *sh, Arena *a, Str name, Value *v, Str cmd = {})
         bprint(sh, "\n");
         return;
     }
-    Str val = v->dyn ? dynvalue(sh, a, v) : v->str;
+    Str val = v->dyn ? dynvalue(sh, a, v) : valstr(a, v);
     if (val.data) {
         bprint(sh, "=");
         bprint(sh, quotevalue(a, val));
@@ -888,8 +888,8 @@ static void printassign(Shell *sh, Arena *a, Str name, Value *v)
         bprint(sh, "\n");
         return;
     }
-    if (!v->str.data && !v->dyn) return;
-    Str val = v->dyn ? dynvalue(sh, a, v) : v->str;
+    if (!v->str.data && !v->hasnum && !v->dyn) return;
+    Str val = v->dyn ? dynvalue(sh, a, v) : valstr(a, v);
     if (!val.data) return;
     bprint(sh, name);
     bprint(sh, "=");
@@ -1412,10 +1412,12 @@ static i32 declarelike(Shell *sh, Str *args, iz nargs, Arena scratch, Str name,
             // var=value export var: as bash, the temporary value and the
             // attribute reach the variable beneath, which outlives it
             Value *under = belowtemp(sh, vname, cur);
-            Str    v     = eq<a.len && !append ? val : cur->str;
+            Str    v     = eq<a.len && !append ? val : valstr(&scratch, cur);
             Str    old   = under->str;
-            under->str   = sclone(sh->store, v);
-            under->dyn   = 0;
+            under->str    = sclone(sh->store, v);
+            under->hasnum = 0;
+            under->num    = 0;
+            under->dyn    = 0;
             under->attrs |= (cur->attrs & ~(V_TEMP|V_LOCAL)) | (on & (V_EXPORT|V_READONLY));
             if ((byte *)old.data >= sh->store->mark) sfreestr(sh->store, old);
             sh->exportgen++;
@@ -1425,7 +1427,7 @@ static i32 declarelike(Shell *sh, Str *args, iz nargs, Arena scratch, Str name,
         if (mklocal) {
             makelocal(sh, &scratch, vname, inherit);
             cur = rawlookup(sh, vname);
-            if (cur && !cur->str.data && !cur->arr) cur = 0;
+            if (cur && !cur->str.data && !cur->hasnum && !cur->arr) cur = 0;
         }
         b32 isarr   = cur && cur->arr && !cur->arr->bucket;
         b32 isassoc = cur && cur->arr && cur->arr->bucket;
@@ -1450,11 +1452,14 @@ static i32 declarelike(Shell *sh, Str *args, iz nargs, Arena scratch, Str name,
             continue;
         }
         if (onref && eq==a.len && self && !(self->attrs & V_NAMEREF) &&
-                self->str.data && !validnameref(self->str)) {
-            Str msg = concat3(&scratch, "`", self->str, "': invalid variable name for name reference");
-            builtinerror(sh, scratch, who, msg);
-            status = 1;
-            continue;
+                (self->str.data || self->hasnum)) {
+            Str ss = valstr(&scratch, self);
+            if (!validnameref(ss)) {
+                Str msg = concat3(&scratch, "`", ss, "': invalid variable name for name reference");
+                builtinerror(sh, scratch, who, msg);
+                status = 1;
+                continue;
+            }
         }
         b32 isref = self && (self->attrs & V_NAMEREF);
         if (isref && !onref && !(off & V_NAMEREF) && eq<a.len && !validnameref(val)) {
@@ -1546,7 +1551,7 @@ static i32 declarelike(Shell *sh, Str *args, iz nargs, Arena scratch, Str name,
                 i32 raw = sh->shopt[S_ARRAY_EXPAND_ONCE] ? SV_RAWKEY : 0;
                 ok = assignelem(sh, scratch, vname, sub, takehead(a, eq-append), val, sflags|raw);
             } else {
-                ok = setvar(sh, scratch, vname, val, sflags);
+                ok = setvar(sh, scratch, vname, val, sflags|SV_ARRAYSTAYS);
             }
             if (!ok) {
                 status = 1;
@@ -1576,8 +1581,40 @@ static i32 b_declare(Shell *sh, Str *args, iz nargs, Arena scratch)
     return declarelike(sh, args, nargs, scratch, args[0], 0, 0);
 }
 
+// The common local NAME[=VALUE] with no options, on names that are
+// plain scalars already (or new). Anything else takes declarelike.
+static b32 localfast(Shell *sh, Str *args, iz nargs, Arena scratch)
+{
+    if (nargs<2 || !sh->funcdepth || sh->shopt[S_LOCALVAR_INHERIT]) return 0;
+    for (iz i = 1; i < nargs; i++) {
+        Str a = args[i];
+        iz  eq = 0;
+        for (; eq<a.len && a[eq]!='='; eq++) {}
+        Str name = takehead(a, eq);
+        if (!name.len || name[0]=='-' || name[0]=='+') return 0;
+        if (eq<a.len && name[name.len-1]=='+') return 0;
+        if (!validvarname(name)) return 0;
+        Value *v = rawlookup(sh, name);
+        if (v && (v->dyn || (v->attrs & ~(u32)V_LOCAL))) return 0;
+    }
+    for (iz i = 1; i < nargs; i++) {
+        Str a = args[i];
+        iz  eq = 0;
+        for (; eq<a.len && a[eq]!='='; eq++) {}
+        Str name = takehead(a, eq);
+        makelocal(sh, &scratch, name);
+        if (eq < a.len) {
+            setvar(sh, scratch, name, cuthead(a, eq+1), 0);
+        } else {
+            varchanged(sh, name);
+        }
+    }
+    return 1;
+}
+
 static i32 b_local(Shell *sh, Str *args, iz nargs, Arena scratch)
 {
+    if (localfast(sh, args, nargs, scratch)) return 0;
     return declarelike(sh, args, nargs, scratch, "local", 0, 1);
 }
 
@@ -2614,7 +2651,14 @@ static Str diskcase(Shell *sh, Arena *a, Str path)
         Str comp = span(out.data+i, out.data+e);
         Str dir  = takehead(out, i);
         if (comp!="." && comp!="..") {
-            Arena   t    = *a;
+            Arena t     = *a;
+            Str   found = LIBMODE || sh->pathmode==PM_MSYS ? Str{}
+                        : os_casename(sh->os, &t, absolute(sh, &t, dir), comp);
+            if (found.len == comp.len) {
+                copybytes(comp.data, found.data, comp.len);
+                i = e;
+                continue;
+            }
             i32     derr = 0;
             Dirent *list = pathlist<W_CDPATH>(sh, &t, dir, &derr);
             for (Dirent *d = list; d; d = d->next) {
@@ -2653,7 +2697,7 @@ static i32 cdhere(Shell *sh, Arena scratch, Str dir, Str target, Str old,
     }
     b32 ok = 1;
     if (t.data) {
-        Stat st = pathstat(sh, scratch, t, 1|W_CHDIR);
+        Stat st = pathstat(sh, scratch, t, 1|W_CHDIR|ST_NOEXEC);
         if (st.err || st.type!=FT_DIR) return -1;
         i32 perr = 0;
         Str dest = physpath<W_CDPATH>(sh, &scratch, t, &perr);
@@ -2694,7 +2738,7 @@ static i32 cdlost(Shell *sh, Arena scratch, Str dir, Str old, b32 printdir,
     b32 ok = 1;
     if (up) {
         Str  t  = canonpath(&scratch, joinpath(&scratch, sh->cwd, dir));
-        Stat st = pathstat(sh, scratch, t, 1|W_CHDIR);
+        Stat st = pathstat(sh, scratch, t, 1|W_CHDIR|ST_NOEXEC);
         if (st.err || st.type!=FT_DIR) {
             *err = st.err ? st.err : E_NOTDIR;
             return -1;
@@ -2726,7 +2770,7 @@ static b32 dotdotok(Shell *sh, Arena scratch, Str path, i32 *err)
         if (span(path.data+i, path.data+e) == "..") {
             Str head = canonpath(&scratch, takehead(path, i));
             if (head!="/" && head!="//") {
-                Stat st = pathstat(sh, scratch, head, 1|W_CDPATH);
+                Stat st = pathstat(sh, scratch, head, 1|W_CDPATH|ST_NOEXEC);
                 if (st.err || st.type!=FT_DIR) {
                     *err = st.err ? st.err : E_NOTDIR;
                     return 0;
@@ -2772,7 +2816,7 @@ static i32 cdtry(Shell *sh, Arena scratch, Str dir, b32 physical,
                 if (msys) cand = msysdir(sh, &scratch, cand);
                 Str abs = isabsolute(sh, cand) || native ? cand : joinpath(&scratch, base, cand);
                 Str full = cdcanon(sh, &scratch, abs);
-                Stat st = pathstat(sh, scratch, full, 1|W_CDPATH);
+                Stat st = pathstat(sh, scratch, full, 1|W_CDPATH|ST_NOEXEC);
                 if (!st.err && st.type==FT_DIR) {
                     target = abs;
                     printdir = viacdpath = 1;
@@ -2800,7 +2844,7 @@ static i32 cdtry(Shell *sh, Arena scratch, Str dir, b32 physical,
         return -1;
     }
     Str  logical = cdcanon(sh, &scratch, target);
-    Stat st      = pathstat(sh, scratch, physical ? target : logical, 1|W_CHDIR);
+    Stat st      = pathstat(sh, scratch, physical ? target : logical, 1|W_CHDIR|ST_NOEXEC);
     i32  dderr   = 0;
     if (!st.err && posix && !physical && !dotdotok(sh, scratch, target, &dderr)) {
         st.err = dderr;
@@ -3555,7 +3599,7 @@ static i32 b_read(Shell *sh, Str *args, iz nargs, Arena scratch)
     // (os_peek), exactly through it. Otherwise a byte at a time.
     b32 peekable = in && in->kind==F_OS && (in->flags & OF_READ) && !edit;
     b32 seekable = 0;
-    if (peekable && os_peek(sh->os, in->h, 0, 0)<0) {
+    if (peekable && (in->seek==2 || os_peek(sh->os, in->h, 0, 0)<0)) {
         peekable = 0;
         seekable = fileseekable(sh, in);
     }
@@ -3609,6 +3653,24 @@ static i32 b_read(Shell *sh, Str *args, iz nargs, Arena scratch)
                 alen = fdread(sh, fd, ahead, want);
                 self->deadline = 0;
                 alen = alen<0 ? 0 : alen;
+            }
+        }
+        // A complete plain line in the first block needs neither the
+        // byte loop nor character counting. Leave escapes, NULs and
+        // newline translation to the general path.
+        if (!aoff && alen && !line.len && held==NOHELD && nchars<0 &&
+            !exact && ahead[alen-1]==delim && delim!='\r') {
+            iz k = 0;
+            for (; k<alen-1; k++) {
+                u8 b = ahead[k];
+                if (!b || b==delim || (!raw && b=='\\') ||
+                    ((crlf || nocr) && b=='\r')) break;
+            }
+            if (k == alen-1) {
+                s = {ahead, k};
+                e = {alloc<u8>(&scratch, k), k};
+                done = 1;
+                break;
             }
         }
         i32 c;
@@ -4415,7 +4477,10 @@ static i32 b_command(Shell *sh, Str *args, iz nargs, Arena scratch)
             return 127;
         }
     }
-    env = envlastarg(sh, &scratch, env, found.data ? found : args[i]);
+    if constexpr (LIBMODE) {
+        Str name = found.data ? found : args[i];
+        env = envlastarg(&scratch, env, find(name, "/")>=0 ? name : pathlookup(sh, &scratch, name));
+    }
     sh->inplacenow = inplaceat(sh, sh->current);  // as bash, which execs it so too
     if (sh->inplacenow && !sh->inplace.pipe) env = lowershlvl(sh, &scratch, env, 1);
     i32 status = runexternal(sh, scratch, args+i, nargs-i, env, found);
@@ -4542,7 +4607,7 @@ static i32 b_exec(Shell *sh, Str *args, iz nargs, Arena scratch)
                 execsigs(sh, 1);
             }
             sh->inplacenow = 1;  // a script without #! takes the shell's place
-            status = runexternal(sh, scratch, argv, nargs-i, env, whole, argv0.data!=0);
+            status = runexternal(sh, scratch, argv, nargs-i, env, whole, argv0.data!=0, 0);
             sh->inplacenow = 0;
             sh->execing = 0;
             if (inplace) {
@@ -4564,7 +4629,8 @@ static i32 b_exec(Shell *sh, Str *args, iz nargs, Arena scratch)
             if (lowered.len) {
                 i64 lvl = 0;
                 parsei64(cuthead(lowered[0], 6), &lvl);
-                setvar(sh, scratch, "SHLVL", fmti64(&scratch, lvl+1));
+                Str next = fmti64(&scratch, lvl+1);  // before the copy
+                setvar(sh, scratch, "SHLVL", next);
                 setattrs(sh, "SHLVL", V_EXPORT, 0);
             }
         }
@@ -5375,7 +5441,7 @@ static void compvars(Var *v, b32 exported, Arena *a, Slice<Str> *out)
 {
     if (!v) return;
     Value *t = v->top;
-    if (t && (t->str.data || t->arr || t->dyn) && (!exported || (t->attrs & V_EXPORT))) {
+    if (t && (t->str.data || t->hasnum || t->arr || t->dyn) && (!exported || (t->attrs & V_EXPORT))) {
         *out = push(a, *out, v->name);
     }
     for (i32 i = 0; i < 4; i++) compvars(v->child[i], exported, a, out);
@@ -5537,6 +5603,9 @@ static Builtin *tablebuiltin(Str name)
     }
     return 0;
 }
+
+static Builtin *builtinat(iz i)       { return builtins + i; }
+static iz builtinindex(Builtin *b)    { return b - builtins; }
 
 static Builtin *anybuiltin(Shell *sh, Str name)
 {

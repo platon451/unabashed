@@ -1032,6 +1032,7 @@ static b32 twoptr(PatCtx *x, PatSeq q)
         if (px < q.len) {
             PatNode *nd = q.nodes + px;
             if (nd->kind == PN_STAR) {
+                if (px == q.len-1) return 1;  // a last star takes the rest
                 nextpx = px;
                 nextsx = sx<n ? sx+cunit(x, sx).len : n+1;
                 px++;
@@ -1741,6 +1742,46 @@ static b32 literalpat(Str pat, i32 flags)
     return 1;
 }
 
+// Literal text, some of it perhaps quoted by backslashes, with a star
+// or none at each end.
+struct StarText {
+    Str text;
+    b32 lead, trail;
+    b32 ok;
+};
+
+static StarText startext(Str pat, i32 flags, Arena *a)
+{
+    StarText r = {};
+    if (!pat.len || (flags & PM_NOCASE)) return r;
+    r.lead = pat[0] == '*';
+    Str t = cuthead(pat, r.lead);
+    iz  n = 0;  // bytes of text
+    b32 quoted = 0;
+    for (iz i = 0; i < t.len; i++, n++) {
+        u8 c = t[i];
+        if (c == '\\') {
+            if (++i == t.len) return r;  // a trailing one has its own rules
+            quoted = 1;
+        } else if (c=='*' && i==t.len-1) {
+            r.trail = 1;
+            break;
+        } else if (c=='*' || c=='?' || c=='[' || (c=='(' && (flags & PM_EXTGLOB))) {
+            return r;
+        }
+    }
+    r.text = takehead(t, n);
+    if (quoted) {
+        r.text.data = alloc<u8>(a, n);
+        for (iz i = 0, k = 0; k < n; i++, k++) {
+            i += t[i] == '\\';
+            r.text.data[k] = t[i];
+        }
+    }
+    r.ok = 1;
+    return r;
+}
+
 static b32 patmatch(Str pat, Str s, i32 flags, Arena scratch)
 {
     if (!(flags & PM_NOCASE) && literalpat(pat, flags)) {
@@ -2316,6 +2357,92 @@ static PatSpan litspan(LitPat p, Str s, i32 mode)
     return r;
 }
 
+// The start of the last n units of s, or -1 without that many. Only for
+// valid UTF-8 in wide mode, where a unit starts at every byte that is
+// not a continuation byte.
+static iz backunits(Str s, iz n, b32 wide)
+{
+    iz i = s.len;
+    for (iz k = 0; k < n; k++) {
+        if (!i) return -1;
+        i--;
+        while (wide && i && (s[i]&0xc0)==0x80) i--;
+    }
+    return i;
+}
+
+// The end of the first n units of s, or -1 without that many.
+static iz frontunits(Str s, iz n, b32 wide)
+{
+    iz i = 0;
+    for (iz k = 0; k < n; k++) {
+        if (i >= s.len) return -1;
+        i += wide ? unitat(s, i, wide).len : 1;
+    }
+    return i;
+}
+
+// x#p, x##p, x%p and x%%p where only one place can match: p has a fixed
+// width, or is a fixed-width rest with one star at the outer end (P* for
+// a prefix, *P for a suffix). A suffix *P matches from every start up to
+// where the last P-wide stretch begins, or from none, so the shortest
+// and longest removals follow from one test of that stretch. Returns 0
+// to leave the decision to the general search.
+static b32 fixedspan(Str pat, Str s, i32 mode, i32 flags, b32 wide,
+                     PatSeq q, iz len, Arena scratch, PatSpan *out)
+{
+    PatSpan r      = {};
+    b32     suffix = mode==PF_SHORTSUFFIX || mode==PF_LONGSUFFIX;
+    if (pat.len==1 && pat[0]=='\\') return 0;
+    if (len >= 0) {
+        iz mlen = bashmatchlen(pat, wide);
+        if (mlen>=0 && mlen!=len) return 0;
+        if (suffix) {
+            iz b = backunits(s, len, wide);
+            if (b>=0 && patmatch(pat, cuthead(s, b), flags, scratch)) {
+                r.beg = b;
+                r.end = s.len;
+                r.ok  = 1;
+            }
+        } else {
+            iz e = frontunits(s, len, wide);
+            if (e>=0 && patmatch(pat, takehead(s, e), flags, scratch)) {
+                r.end = e;
+                r.ok  = 1;
+            }
+        }
+        *out = r;
+        return 1;
+    }
+
+    if (q.len < 2) return 0;
+    PatNode *edge = suffix ? q.nodes : q.nodes+q.len-1;
+    u8       star = suffix ? pat[0] : pat[pat.len-1];
+    if (edge->kind!=PN_STAR || star!='*') return 0;
+    Str     rest = suffix ? cuthead(pat, 1) : takehead(pat, pat.len-1);
+    PatComp k    = {};
+    PatSeq  rq   = patcompile(&k, rest, flags, wide, &scratch);
+    if (k.deep || k.quirk) return 0;
+    iz rl = truelen(rq, wide);
+    if (rl<0 || bashmatchlen(rest, wide)!=rl) return 0;
+    if (suffix) {
+        iz b = backunits(s, rl, wide);
+        if (b>=0 && patmatch(rest, cuthead(s, b), flags, scratch)) {
+            r.beg = mode==PF_SHORTSUFFIX ? b : 0;
+            r.end = s.len;
+            r.ok  = 1;
+        }
+    } else {
+        iz e = frontunits(s, rl, wide);
+        if (e>=0 && patmatch(rest, takehead(s, e), flags, scratch)) {
+            r.end = mode==PF_SHORTPREFIX ? e : s.len;
+            r.ok  = 1;
+        }
+    }
+    *out = r;
+    return 1;
+}
+
 // Find a match by evaluating the compiled pattern.
 static PatSpan evalspan(Str pat, Str s, i32 mode, i32 flags, Arena scratch)
 {
@@ -2343,6 +2470,10 @@ static PatSpan evalspan(Str pat, Str s, i32 mode, i32 flags, Arena scratch)
         return probespan(pat, s, mode, flags, wide, scratch);
     }
     iz len = truelen(q, wide);
+    if (mode==PF_SHORTPREFIX || mode==PF_LONGPREFIX ||
+            mode==PF_SHORTSUFFIX || mode==PF_LONGSUFFIX) {
+        if (fixedspan(pat, s, mode, flags, wide, q, len, scratch, &r)) return r;
+    }
     if (mode==PF_FIRST || mode==PF_ANCHORSTART || mode==PF_ANCHOREND) {
         iz  mlen = bashmatchlen(pat, wide);
         b32 bs   = pat.len==1 && pat[0]=='\\';

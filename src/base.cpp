@@ -1,6 +1,11 @@
 // Foundation: types, arenas, strings, buffers, maps, sorting
 // This is free and unencumbered software released into the public domain.
 
+#if defined(_WIN32) && !defined(__x86_64__)
+#error unabashed requires Windows x64
+#endif
+static_assert(sizeof(void *) == 8, "unabashed requires 64-bit pointers");
+
 using u8   = unsigned char;
 using b32  = decltype(0);
 using i32  = decltype(0);
@@ -46,13 +51,11 @@ void *operator new(uz, T *p) noexcept { return p; }
 
 // Unoptimized frames (the -O0 debug build, with UBSan) are several times
 // the size of optimized ones, so that the stack sizes and margins made
-// for those scale up, where 64-bit address space leaves room: a fiber's
-// stack is only reserved until used. The main thread's is the process's
-// (ulimit -s).
+// for those scale up. A fiber's stack is only reserved until used.
 #if __OPTIMIZE__
 enum : iz { STACKSCALE = 1 };
 #else
-enum : iz { STACKSCALE = sizeof(void *)==8 ? 8 : 1 };
+enum : iz { STACKSCALE = 8 };
 #endif
 
 // The stack a recursion over its input may use (a parse tree's walk, a
@@ -126,6 +129,71 @@ asm (
 );
 #define jmpset(b)   jmpsetasm(&(b))
 #define jmpback(b)  jmpbackasm(&(b))
+#elif __clang__ && _WIN32
+// Likewise for clang on Windows x64: the frame address that its
+// __builtin_setjmp stores is not the biased rbp of a Win64 frame, but
+// __builtin_longjmp loads it into rbp (clang 22.1).
+struct JmpBuf { void *r[32]; };
+extern "C" [[gnu::returns_twice]] i32 jmpsetasm(JmpBuf *) asm("jmpsetasm");
+extern "C" [[noreturn]] void jmpbackasm(JmpBuf *) asm("jmpbackasm");
+asm (
+    "        .text\n"
+    "        .p2align 4\n"
+    "jmpsetasm:\n"
+    "        mov   %rbx, 0(%rcx)\n"
+    "        mov   %rbp, 8(%rcx)\n"
+    "        mov   %rsi, 16(%rcx)\n"
+    "        mov   %rdi, 24(%rcx)\n"
+    "        mov   %r12, 32(%rcx)\n"
+    "        mov   %r13, 40(%rcx)\n"
+    "        mov   %r14, 48(%rcx)\n"
+    "        mov   %r15, 56(%rcx)\n"
+    "        lea   8(%rsp), %rax\n"
+    "        mov   %rax, 64(%rcx)\n"
+    "        mov   (%rsp), %rax\n"
+    "        mov   %rax, 72(%rcx)\n"
+    "        stmxcsr 80(%rcx)\n"
+    "        fnstcw 84(%rcx)\n"
+    "        movups %xmm6, 96(%rcx)\n"
+    "        movups %xmm7, 112(%rcx)\n"
+    "        movups %xmm8, 128(%rcx)\n"
+    "        movups %xmm9, 144(%rcx)\n"
+    "        movups %xmm10, 160(%rcx)\n"
+    "        movups %xmm11, 176(%rcx)\n"
+    "        movups %xmm12, 192(%rcx)\n"
+    "        movups %xmm13, 208(%rcx)\n"
+    "        movups %xmm14, 224(%rcx)\n"
+    "        movups %xmm15, 240(%rcx)\n"
+    "        xor   %eax, %eax\n"
+    "        ret\n"
+    "jmpbackasm:\n"
+    "        mov   0(%rcx), %rbx\n"
+    "        mov   8(%rcx), %rbp\n"
+    "        mov   16(%rcx), %rsi\n"
+    "        mov   24(%rcx), %rdi\n"
+    "        mov   32(%rcx), %r12\n"
+    "        mov   40(%rcx), %r13\n"
+    "        mov   48(%rcx), %r14\n"
+    "        mov   56(%rcx), %r15\n"
+    "        ldmxcsr 80(%rcx)\n"
+    "        fldcw 84(%rcx)\n"
+    "        movups 96(%rcx), %xmm6\n"
+    "        movups 112(%rcx), %xmm7\n"
+    "        movups 128(%rcx), %xmm8\n"
+    "        movups 144(%rcx), %xmm9\n"
+    "        movups 160(%rcx), %xmm10\n"
+    "        movups 176(%rcx), %xmm11\n"
+    "        movups 192(%rcx), %xmm12\n"
+    "        movups 208(%rcx), %xmm13\n"
+    "        movups 224(%rcx), %xmm14\n"
+    "        movups 240(%rcx), %xmm15\n"
+    "        mov   72(%rcx), %rdx\n"
+    "        mov   64(%rcx), %rsp\n"
+    "        mov   $1, %eax\n"
+    "        jmp   *%rdx\n"
+);
+#define jmpset(b)   jmpsetasm(&(b))
+#define jmpback(b)  jmpbackasm(&(b))
 #else
 struct JmpBuf { void *r[5]; };
 #define jmpset(b)   __builtin_setjmp((b).r)
@@ -148,6 +216,7 @@ struct Mem {
     Os   *os;
     byte *commit;  // committed end
     byte *limit;   // reservation end
+    JmpBuf *overflow = {};  // optional bounded compilation, retry in scratch
 };
 
 // Provided by the platform layer: report out-of-memory and exit.
@@ -160,6 +229,7 @@ static void arenagrow(Arena *a, iz size, iz pad, iz count)
     Mem  *m     = a->mem;
     byte *limit = m ? m->limit : a->end;
     if (count >= (limit - a->beg - pad)/size) {
+        if (m && m->overflow) jmpback(*m->overflow);
         os_oom();
     }
     byte *need = a->beg + pad + count*size;
@@ -208,16 +278,17 @@ static T *alloccopy(Arena *a, T *p)
 // Like alloc<T>, but default-initialized rather than zeroed: for a large
 // T that its user fills in, on a hot path.
 template<typename T>
-static T *allocraw(Arena *a)
+static T *allocraw(Arena *a, iz count = 1)
 {
     iz size = sizeof(T);
     iz pad  = -(uz)a->beg & (alignof(T) - 1);
-    if (1 >= (a->end - a->beg - pad)/size) {
-        arenagrow(a, size, pad, 1);
+    if (count >= (a->end - a->beg - pad)/size) {
+        arenagrow(a, size, pad, count);
     }
     T *r = (T *)(a->beg + pad);
-    a->beg += pad + size;
-    return new (r) T;
+    a->beg += pad + count*size;
+    for (iz i = 0; i < count; i++) new (r+i) T;
+    return r;
 }
 
 // Like alloc<u8>, but does not zero the memory.
@@ -259,7 +330,7 @@ struct Str {
         return data[i];
     }
 
-    bool operator==(Str s)
+    bool operator==(Str s) const
     {
         if (len != s.len) {
             return 0;
@@ -270,6 +341,11 @@ struct Str {
             if (data[i] != s.data[i]) return 0;
         }
         return 1;
+    }
+
+    bool operator!=(Str s) const
+    {
+        return !(*this == s);
     }
 };
 
@@ -316,7 +392,14 @@ static b32 endswith(Str s, Str suffix)
 static i32 compare(Str a, Str b)  // like memcmp, byte-wise
 {
     iz len = a.len<b.len ? a.len : b.len;
-    for (iz i = 0; i < len; i++) {
+    iz i = 0;
+    for (; len-i>=8; i+=8) {
+        u64 x, y;
+        __builtin_memcpy(&x, a.data+i, 8);
+        __builtin_memcpy(&y, b.data+i, 8);
+        if (x!=y) break;
+    }
+    for (; i < len; i++) {
         i32 d = a[i] - b[i];
         if (d) return d;
     }
@@ -345,6 +428,10 @@ static iz find(Str s, Str needle)  // the first occurrence, -1 if none
     if (!needle.len) {
         return 0;
     }
+    if (needle.len==1) {
+        for (iz i = 0; i<s.len; i++) if (s[i]==needle[0]) return i;
+        return -1;
+    }
     for (iz i = 0; i <= s.len-needle.len; i++) {
         if (s[i]==needle[0] && takehead(cuthead(s, i), needle.len)==needle) {
             return i;
@@ -357,6 +444,10 @@ static iz rfind(Str s, Str needle)  // the last occurrence, -1 if none
 {
     if (!needle.len) {
         return s.len;
+    }
+    if (needle.len==1) {
+        for (iz i = s.len; i>0; i--) if (s[i-1]==needle[0]) return i-1;
+        return -1;
     }
     for (iz i = s.len-needle.len; i >= 0; i--) {
         if (s[i]==needle[0] && takehead(cuthead(s, i), needle.len)==needle) {
@@ -527,20 +618,26 @@ struct Slice {
 };
 
 template<typename T>
-static Slice<T> push(Arena *a, Slice<T> s, T v)
+[[gnu::noinline]] static Slice<T> pushgrow(Arena *a, Slice<T> s)
 {
-    if (s.len == s.cap) {
-        if (!s.data || (byte *)(s.data+s.cap) != a->beg) {
-            T *data = alloc<T>(a, s.cap);
-            for (iz i = 0; i < s.len; i++) {
-                data[i] = s.data[i];
-            }
-            s.data = data;
+    if (!s.data || (byte *)(s.data+s.cap) != a->beg) {
+        T *data = allocraw<T>(a, s.cap);
+        for (iz i = 0; i < s.len; i++) {
+            data[i] = s.data[i];
         }
-        iz extend = s.cap ? s.cap : 8;
-        alloc<T>(a, extend);
-        s.cap += extend;
+        s.data = data;
     }
+    iz extend = s.cap ? s.cap : 8;
+    alloc<T>(a, extend);
+    s.cap += extend;
+    return s;
+}
+
+// Inline but for growing: every argument of every command comes here.
+template<typename T>
+[[gnu::always_inline]] static inline Slice<T> push(Arena *a, Slice<T> s, T v)
+{
+    if (s.len == s.cap) s = pushgrow(a, s);
     s.data[s.len++] = v;
     return s;
 }
@@ -695,14 +792,42 @@ static Str finish(Buf *b)
 
 // Stable merge sort
 
-template<typename T>
-static void sort(T *a, iz n, b32 (*less)(T *, T *), Arena scratch)
+template<typename T, typename Less>
+static void sort(T *a, iz n, Less less, Arena scratch)
 {
-    if (n < 2) {
+    if (n < 2) return;
+    // Directory listings often arrive sorted or reversed. Only reverse
+    // a strictly decreasing sequence, so ties retain their input order.
+    b32 desc = less(a+1, a);
+    iz end = 2;
+    while (end<n && less(a+end, a+end-1)==desc) end++;
+    if (end == n) {
+        if (desc) {
+            for (iz i = 0; i < n/2; i++) {
+                T t = a[i];
+                a[i] = a[n-1-i];
+                a[n-1-i] = t;
+            }
+        }
         return;
     }
+    // Insertion sort small runs, then alternate the merge destination.
+    enum { RUN = 12 };
+    for (iz lo = 0; lo < n; lo += RUN) {
+        for (iz i = lo+1; i<n && i<lo+RUN; i++) {
+            T v = a[i];
+            iz j = i;
+            while (j>lo && less(&v, a+j-1)) {
+                a[j] = a[j-1];
+                j--;
+            }
+            a[j] = v;
+        }
+    }
+    if (n <= RUN) return;
+    T *out = a;
     T *tmp = alloc<T>(&scratch, n);
-    for (iz width = 1; width < n; width *= 2) {
+    for (iz width = RUN; width < n; width *= 2) {
         for (iz lo = 0; lo < n; lo += 2*width) {
             iz mid = lo+width < n ? lo+width : n;
             iz hi  = lo+2*width < n ? lo+2*width : n;
@@ -713,8 +838,9 @@ static void sort(T *a, iz n, b32 (*less)(T *, T *), Arena scratch)
             while (i < mid) tmp[k++] = a[i++];
             while (j < hi)  tmp[k++] = a[j++];
         }
-        for (iz i = 0; i < n; i++) {
-            a[i] = tmp[i];
-        }
+        T *t = a;
+        a = tmp;
+        tmp = t;
     }
+    if (a != out) copybytes(out, a, n*(iz)sizeof(T));
 }

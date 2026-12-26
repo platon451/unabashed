@@ -6,6 +6,8 @@
 #     output checksums that must match
 #   - bench/agent/run (startup and short commands), also with Git Bash
 #   - bench/bash_bench.py (agent invocation forms), also with Git Bash
+#   - bench/throttle.py and a native-mode cd loop
+#   - the VOS tests and t/win32, for both builds' changes to be judged
 # and uploads the logs with a report.md as the windows-perf artifact.
 #
 # Hosted runners are shared VMs, so compare the two binaries within one
@@ -153,11 +155,124 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $root = $env:GITHUB_WORKSPACE
+          # or find and sort resolve to the System32 programs
+          $env:PATH = "$(Split-Path $env:GITBASH);$env:PATH"
           python bench/bash_bench.py --repo $root --git $env:GITBASH `
             --shell "before=$root\bash-before.exe" --shell "after=$root\bash.exe" `
             --only git-lean,before,after --baseline before --runs 5 `
             --out results/bash_bench 2>&1 | Tee-Object -FilePath results/bash-bench.txt
           exit $LASTEXITCODE
+
+      - name: Run bench/throttle.py
+        id: throttle
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$W64"):$PATH"
+          python bench/throttle.py --runs 5 2>&1 | tee results/throttle.txt
+
+      - name: Time native-mode cd
+        id: cd
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          loop='i=0; while [ $i -lt 2000 ]; do cd C:/windows/system32; cd C:/windows; i=$((i+1)); done; pwd'
+          # named sh.exe, the shell takes native paths
+          mkdir -p "$temp/sh-before" "$temp/sh-after"
+          cp bash-before.exe "$temp/sh-before/sh.exe"
+          cp bash.exe "$temp/sh-after/sh.exe"
+          for r in 1 2 3; do
+            for side in before after; do
+              start=$(date +%s.%N)
+              "$temp/sh-$side/sh.exe" -c "$loop"
+              end=$(date +%s.%N)
+              awk -v s=$side -v t0=$start -v t1=$end \
+                'BEGIN { printf "%-6s 4000 cd %6.2fs\n", s, t1 - t0 }'
+            done
+          done 2>&1 | tee results/native-cd.txt
+
+      - name: Run the VOS tests
+        id: vos
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -uo pipefail
+          (export PATH="$(cygpath -u "$W64"):$PATH"
+           g++ -std=c++20 -g0 -Og -Wl,--stack,0x2000000 -o tests.exe main_test.cpp) || exit 1
+          # In batches: t/exec alone nearly fills a Windows command line
+          ls t/exec/*.sh t/parse/*.sh t/winvos/*.sh t/edit/*.ed >results/vos-all.txt
+          mkdir -p results/vos
+          split -n r/12 results/vos-all.txt results/vos/batch.
+          : >results/vos/batch.builtin  # no fixtures: the built-in tests
+          cat >results/vos/one.sh <<'EOF'
+          timeout -k 5 120 ./tests.exe $(cat "$1") >"$1.log" 2>&1 </dev/null
+          st=$?
+          [ $st = 0 ] || echo "FAIL ${1##*/}: status $st" >>"$1.log"
+          exit 0
+          EOF
+          ls results/vos/batch.* | xargs -P 3 -n 1 bash results/vos/one.sh
+          cat results/vos/batch.*.log | tr -d '\r' >results/vos-full.txt
+          awk -v all="$(wc -l <results/vos-all.txt)" '
+              /^FAIL/ { print; bad = 1 }
+              /^[0-9]+ specs,/ { specs += $1; sfail += $3 }
+              /^[0-9]+ tests,/ { sum += $1; tfail += $3 }
+              END {
+                  printf "%d tests, %d failed (built-ins once per batch)\n", sum, tfail
+                  printf "%d of %d specs, %d failed\n", specs, all, sfail
+                  exit bad || sfail || tfail || specs != all
+              }' results/vos-full.txt | tee results/vos.txt
+
+      # For cases 014, 015 and 022 alone. Its host refuses some runners, so
+      # the first to get it caches it for the others.
+      - name: BusyBox from the cache
+        id: busybox
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/busybox
+          key: busybox-w64-FRP-6354-g5f09fb446
+      - name: Get a full BusyBox
+        if: ${{ !cancelled() && steps.busybox.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'busybox-download.exe'
+          Invoke-WebRequest 'https://frippery.org/files/busybox/busybox-w64-FRP-6354-g5f09fb446.exe' -OutFile $exe
+          $want = '95343c871869cc0ab57ecec26b2f9af0370eb9c954f7e5ddd017163e4e0d09a0'
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $want) { throw 'BusyBox checksum mismatch' }
+          # The directory only now: an empty one would be cached
+          $dir = Join-Path $env:RUNNER_TEMP 'busybox'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Move-Item $exe (Join-Path $dir 'busybox.exe')
+
+      - name: Run t/win32, baseline and current
+        id: win32
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -uo pipefail
+          export PATH="$(cygpath -u "$W64"):$PATH"
+          export PATH="$(cygpath -u "$RUNNER_TEMP")/busybox:$PATH"
+          root=$(cygpath -m "$GITHUB_WORKSPACE")
+          status=0
+          for side in before after; do
+            exe=bash.exe
+            [ $side = before ] && exe=bash-before.exe
+            mkdir -p "C:/scratch/$side"
+            cp $exe "C:/scratch/$side/unabashed.exe"
+            echo "== $side ==" >>results/win32.txt
+            sh t/win32/run -s "C:/scratch/$side/unabashed.exe" -x \
+              "C:/scratch/ub-win-$side" >>results/win32.txt 2>&1 || status=1
+          done
+          tail -n 40 results/win32.txt
+          exit $status
 
       - name: Write report
         if: ${{ always() }}
@@ -166,6 +281,10 @@ jobs:
           THROUGHPUT: ${{ steps.throughput.outcome }}
           AGENT: ${{ steps.agent.outcome }}
           FORMS: ${{ steps.forms.outcome }}
+          THROTTLE: ${{ steps.throttle.outcome }}
+          CDTIME: ${{ steps.cd.outcome }}
+          VOS: ${{ steps.vos.outcome }}
+          WIN32: ${{ steps.win32.outcome }}
         run: |
           mkdir -p results
           python - <<'EOF'
@@ -193,7 +312,9 @@ jobs:
               times[name][side].append(float(t))
           out = ['# Windows performance report', '', '```', read('info.txt').rstrip(), '```', '']
           for var, title in (('THROUGHPUT', 'bench/run'), ('AGENT', 'bench/agent'),
-                             ('FORMS', 'bash_bench.py')):
+                             ('FORMS', 'bash_bench.py'), ('THROTTLE', 'bench/throttle.py'),
+                             ('CDTIME', 'native cd'), ('VOS', 'VOS tests'),
+                             ('WIN32', 't/win32')):
               out.append('- %s: %s' % (title, os.environ.get(var) or 'not run'))
           out += ['', '## bench/run, median seconds', '',
                   '| benchmark | before | after | change |', '|---|---:|---:|---:|']
@@ -207,6 +328,9 @@ jobs:
           if differs:
               out += ['', 'Output mismatches:', '', '```'] + differs + ['```']
           for title, name in (('bench/agent, ms per command', 'bench-agent.txt'),
+                              ('bench/throttle.py', 'throttle.txt'),
+                              ('native-mode cd', 'native-cd.txt'),
+                              ('VOS tests', 'vos.txt'),
                               ('bash_bench.py', 'bash-bench.txt')):
               out += ['', '## ' + title, '', '```', read(name).rstrip(), '```']
           with open('results/report.md', 'w', encoding='utf-8') as f:

@@ -61,13 +61,7 @@ W32(void *,    GetProcAddress(uintptr_t, char const *));
 void *memcpy(void *restrict d, void const *restrict s, size_t n)
 {
     void *r = d;
-    #if defined(__x86_64__) || defined(__i386__)
     __asm volatile ("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
-    #else
-    unsigned char *dd = d;
-    unsigned char const *ss = s;
-    for (size_t i = 0; i < n; i++) dd[i] = ss[i];
-    #endif
     return r;
 }
 
@@ -86,12 +80,7 @@ void *memmove(void *d, void const *s, size_t n)
 void *memset(void *d, int c, size_t n)
 {
     void *r = d;
-    #if defined(__x86_64__) || defined(__i386__)
     __asm volatile ("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory");
-    #else
-    unsigned char *dd = d;
-    for (size_t i = 0; i < n; i++) dd[i] = (unsigned char)c;
-    #endif
     return r;
 }
 
@@ -187,15 +176,9 @@ static int ctrlcignored(void)
 {
     unsigned char *peb = 0, *params = 0;
     unsigned flags = 0;
-    #if defined(__x86_64__)
     __asm volatile ("mov %%gs:0x60, %0" : "=r"(peb));
     memcpy(&params, peb+0x20, sizeof(params));
     memcpy(&flags, params+0x18, 4);
-    #elif defined(__i386__)
-    __asm volatile ("mov %%fs:0x30, %0" : "=r"(peb));
-    memcpy(&params, peb+0x10, sizeof(params));
-    memcpy(&flags, params+0x14, 4);
-    #endif
     return flags & 1;
 }
 
@@ -506,7 +489,6 @@ static int startswith(uint16_t const *a, char const *s)
     return !*s;
 }
 
-__attribute((force_align_arg_pointer))
 void mainCRTStartup(void)
 {
     static char line[3*32768];

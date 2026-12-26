@@ -273,7 +273,10 @@ static PathCtx *copypaths(Arena *a, PathCtx *p)
     }
     r->cygdrive = clone(a, p->cygdrive);
     r->cwd      = clone(a, p->cwd);
-    for (i32 i = 0; i < 26; i++) r->drivecwd[i] = clone(a, p->drivecwd[i]);
+    if (p->drivecwd) {
+        r->drivecwd = alloc<Str>(a, 26);
+        for (i32 i = 0; i < 26; i++) r->drivecwd[i] = clone(a, p->drivecwd[i]);
+    }
     r->temp     = clone(a, p->temp);
     r->windir   = clone(a, p->windir);
     return r;
@@ -291,6 +294,7 @@ static File *copyfile(Shell *c, File *f)
         if (h == BADHANDLE) return 0;
     }
     File *r = newfile(c, f->kind, f->flags);
+    r->stage = f->stage;
     switch (f->kind) {
     case F_OS:
         r->h    = h;
@@ -573,6 +577,7 @@ static Image imagebuild(Shell *sh, Node *n, ImageRef im, b32 keepjobs = 0)
     r.mem     = mem;
     st->a     = r;
     st->base  = im.base;
+    st->image = 1;
 
     Shell *c = shellcopy(sh, &st->a, st, 1);
     if (n->kind != N_SIMPLE) c->catchfatal = CATCH_LEVEL;
@@ -1150,7 +1155,7 @@ static Handle spawndirect(Shell *sh, Node *stage, File *in, File *out,
         out->refs++;
         fdset(sh, 1, out, 0, &scratch);
     }
-    Spawnto sp = {BADHANDLE, 0, 0};
+    Spawnto sp = {BADHANDLE, 0, 0, !isstage};
     SubJob  j  = {};
     j.kind = SUB_NODE;
     j.node = stage;
@@ -1425,12 +1430,14 @@ static void runpipeline(Shell *sh, Node *n, Arena scratch)
                 return;
             }
             in[k+1] = newfile(sh, F_OS, OF_READ);
+            in[k+1]->stage = sh->subshell + 1;
             in[k+1]->h = p.r;
             out[k] = newfile(sh, F_OS, OF_WRITE);
             out[k]->h = p.w;
         } else {
             Pipe *p = newpipe(s);
             in[k+1] = newfile(sh, F_PIPE, OF_READ);
+            in[k+1]->stage = sh->subshell + 1;
             in[k+1]->pipe = p;
             out[k] = newfile(sh, F_PIPE, OF_WRITE);
             out[k]->pipe = p;

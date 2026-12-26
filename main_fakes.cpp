@@ -417,7 +417,7 @@ static Str os_uname(Os *, Arena *a, i32 field)
 int main(int argc, char **argv)
 {
     static Os os;
-    iz    size = (iz)1 << (sizeof(void *)==8 ? 34 : 29);
+    iz    size = (iz)1 << 34;
     byte *base = os_reserve(&os, size);
     if (!base) os_oom();
     os.mem.os     = &os;

@@ -49,8 +49,7 @@ Found while writing unabashed.1 (2026-11-08), not yet fixed:
   also rewrites CDPATH and MANPATH.
 - A native child of an msys shell whose PATH is missing or empty gets
   `PATH=<root>\usr` (MSYS2's rule), a directory w64devkit lacks.
-- The x86_64 build sets no PE subsystem version (the i686 build sets
-  5.01), so it is untested on XP x64.
+- The x86_64 build sets no PE subsystem version and is untested on XP x64.
 - The shell's own console output shows bytes that are not UTF-8 as the
   Latin-1 character of the same value; the editor shows U+FFFD.
 - A `#!/bin/sh` or `#!/bin/bash` script runs in a copy of the shell
@@ -76,6 +75,13 @@ Found while writing unabashed.1 (2026-11-08), not yet fixed:
   mode drop it at import).
 - A shell that dies of SIGINT exits 0xC000013A, so a parent that keeps
   only the low byte sees 58, not 130 (Git Bash maps the code to 130).
+- The executable turns on VT output for the consoles of its stdout and
+  stderr at startup and leaves it on at exit, as cmd.exe does (`convt`,
+  src/win32.cpp), so its parent gets the console back in VT mode.
+  Restoring the old mode at exit took VT away from whatever still wrote
+  to the console: a background job or a shell beside it in a pipeline
+  that had written before went on with raw escapes (`File.tty` is
+  asked once), as did a program that had turned VT on for itself.
 
 
 ## Found by tools/diffuzz
@@ -84,6 +90,8 @@ From its first runs (2026-11-24, 44,000 scripts against bash 5.3), not
 yet fixed. Each was confirmed by hand in the oracle container unless
 it says otherwise.
 
+- `K=1 export -p` lists the temporary K, which bash leaves out (seen
+  against Git Bash 5.3.15; `K=1 declare -px` likewise).
 - The words of a redirection bash applies in its child (a program's,
   a subshell's) have their side effects in the shell: an arithmetic
   assignment, `${x:=v}`, a `${ cmd; }`, and a `{a[i++]}` subscript.
@@ -171,6 +179,16 @@ Left from the trap findings (Q56), each checked against bash 5.3:
   process N", N that pipeline's long-reaped process
   (`trap 'echo x' EXIT; : | :; echo $((1.5)) & wait`).
 
+- Arithmetic (found 2026-12-25, accepted): in bash 5.3 a nested subscript
+  is a syntax error when the expression also holds `~`, `$` or a backquote,
+  as in `$(( a[a[0]] + $x ))`: expanding the expression backslashes the
+  inner brackets. `let` and `declare -i` are not affected. We evaluate it.
+- Arithmetic (found 2026-12-25, accepted): after `(( a[-3]++ ))` on an
+  unset `declare -i a` reports a bad subscript, bash has also dropped the
+  `-i` attribute. We keep it.
+- Arithmetic (found 2026-12-25): for `(( b[--j]++ ))` or `op=` with a
+  subscript below the start, bash evaluates the subscript again for the
+  assignment, so `j` ends one lower than ours.
 
 ## The library
 
@@ -252,6 +270,9 @@ limits) and tools/ubhost.expect. Not yet fixed:
 
 Moved from M5a: limits of the test tiers, not of the shell.
 
+- `t/win32/027-pipe-handoff.sh` on Windows build 26300: both normal
+  and XP I/O printed `st=142`, `l1`, `end`, missing `l2`. Reproduced
+  on the pre-optimization x64 executable too. Cause undetermined.
 - **t/winvos/ is a hand-checked baseline**, not oracle output (steps
   4-8, specs 001-017 and 024); change it deliberately.
 - **FUZZ_WIN only runs the native persona**; the msys persona and the
@@ -490,15 +511,10 @@ Moved from M5a: limits of the test tiers, not of the shell.
   `g | "$U" -c "cat >/dev/null"`, the child shell missed the Ctrl-C),
   down from 3 in 40 before programs started after an unseen Ctrl-C were
   ended (os_spawn's unseen rule) and before notemissedspawn compared
-  creation times; the cause of the rest is not known. A 32-bit shell
-  reading a 64-bit child's PEB (console image, Ctrl-C ignored,
-  initializing, same image) gets "unknown". On Windows 11 the i686
-  build in XP I/O mode (-x) fails 008 ("after 0") about 3 runs in 10,
-  as much with builds from before M5b step 6.
+  creation times; the cause of the rest is not known.
   Accepted in M7 (step 8): a console delivers Ctrl-C only to the
   processes attached at that moment, and each case above is
-  narrowed as far as the console lets a shell see; the 008 failure
-  (also 1 run in 12 on Windows 11, i686 in XP I/O mode) is the
+  narrowed as far as the console lets a shell see; the 008 failure is the
   wrapper case: w64devkit's cat.exe stub starting busybox late.
   Native mode, which skips the stubs, does not have it.
 - **Accepted: Win32: a foreign program's Ctrl-C handler that starts a program is
@@ -618,9 +634,6 @@ Moved from M5a: limits of the test tiers, not of the shell.
   MSYS2_ENV_CONV_EXCL and MSYS_NO_PATHCONV do not stop it). Only a
   Cygwin parent (a trampoline such as Git's env.exe) could pass one
   through. Removed from t/msys/037.
-- **Accepted: a 32-bit build's identity is i686** (MACHTYPE,
-  HOSTTYPE, BASH_VERSINFO[5]) where 64-bit Git Bash says x86_64;
-  t/msys/run normalizes it for a 32-bit shell (tools/README.md).
 - **Accepted: busybox-w32's read after a backslash CR LF continuation**
   (1.39.0, M5a step 10): it ends the continued line at the next CR and
   leaves that line's LF unread, so the next `read` gets an empty line.
@@ -705,7 +718,7 @@ Moved from M5a: limits of the test tiers, not of the shell.
   program's output is set as it closes it, not per write. A clipboard
   another program holds is Permission denied after a few hundred ms of
   retries (0.3 s on Windows 11, 0.17 s on XP), where Git Bash silently reads nothing or drops the write.
-  Text is capped at 64 MiB (2 MiB in the 32-bit build), past which
+  Text is capped at 64 MiB, past which
   writes fail with ENOMEM. (notes/research/msys2.md)
 - **Accepted: identity is not re-rendered by msyspath** (M7 step 9, from
   M5a): toggling it re-renders PATH and PWD only; BASH, OSTYPE, MACHTYPE
@@ -756,3 +769,23 @@ Moved from M5a: limits of the test tiers, not of the shell.
   (more stay /dev/fd/N); a grandchild still reading a bridge's path
   after its program has exited is cut off, as the procsub's descriptor
   closes with the command. (m5a.md step 8, M9 step 5)
+- **Accepted: MSYS2 programs append at a position.** A program that
+  Cygwin did not start takes a handle that can only append for one to
+  read, so `>>` gives it one that writes, placed at the end. Two such
+  programs appending to one file at the same time, each with a `>>` of
+  its own, can overwrite each other, as when cmd.exe starts them. In Git
+  Bash they learn of O_APPEND. (win32.cpp, writable)
+- **Accepted: some programs run in-process.** cat, head, wc, basename,
+  dirname, rm, mkdir and touch in their plain forms are done by the
+  shell where PATH leads to an MSYS2 program or w64devkit's busybox
+  (applets.cpp). They have no process: `times` and `time` count them as
+  the shell's own time, and a process monitor does not see them. An INT
+  trap, job control, `&` and terminals get the real program.
+  UNABASHED_APPLETS=0 turns this off. (perf.md)
+- **Accepted: programs share a hidden console.** A shell started without
+  a console gives its native programs one between them (Windows 11
+  24H2), so a console mode or code page one of them sets, and a Ctrl-C it
+  sends to its whole console, reach the others running or started later,
+  as in a terminal; the shell ignores that Ctrl-C. MSYS2 programs and
+  w64devkit's simple applets get no console at all: there /dev/tty fails
+  to open where it was a console no one could see. (perf.md)

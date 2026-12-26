@@ -23,6 +23,8 @@ enum : i32 {
 
 static Builtin *findbuiltin(Shell *, Str name);
 static Builtin *tablebuiltin(Str name);
+static Builtin *builtinat(iz i);
+static iz       builtinindex(Builtin *);
 static Builtin *usablebuiltin(Shell *, Builtin *);
 static Rlimit   nofilelimit(Shell *);  // builtins.cpp
 static i32      runbuiltin(Shell *, Builtin *, Str *, iz, Arena);
@@ -307,15 +309,8 @@ static void bprinti(Shell *sh, i64 v)
 // A scratch arena for nesting depth, newly reserved.
 static Pooled *newpooled(Shell *sh, i32 depth)
 {
-    // 32-bit address space holds only a few full-size reservations:
-    // the first level (most comsubs) gets half, deeper ones what a
-    // vproc gets. Past the table (deep recursion through $( ), as far
-    // as the stack allows) each gets less, and where even that does
-    // not fit, as much as does
-    iz cap = sizeof(void *)==4 && depth<=1 ? sh->reserve/2
-           : sizeof(void *)==4             ? sh->sched->reserve
-           : depth<NPOOL                   ? sh->reserve
-           :                                 sh->reserve/16;
+    // Past the pool table (deep recursion through $( )), reserve less.
+    iz cap = depth<NPOOL ? sh->reserve : sh->reserve/16;
     Arena a = {};
     for (iz floor = (iz)1<<18; !a.beg; cap /= 2) {
         a = newarena(sh->os, cap, cap>floor);
@@ -368,8 +363,14 @@ static void keepcmdtext(Shell *sh, byte *beg, byte *end)
     Str    s       = cmdtext(sh, &scratch);
     Store *st      = sh->store;
     Str    old     = sh->cmdtext;
-    sh->cmdtext = sclone(st, s);
     sh->cmdnode = 0;
+    if (s.len && !st->hold && old.data && (byte *)old.data >= st->mark &&
+            sizeclass(old.len) < NFREE && sizeclass(s.len) == sizeclass(old.len)) {
+        copybytes(old.data, s.data, s.len);
+        sh->cmdtext = {old.data, s.len};
+        return;
+    }
+    sh->cmdtext = sclone(st, s);
     if ((byte *)old.data >= st->mark) {
         sfreestr(st, old);
     }
@@ -462,7 +463,14 @@ static Str arithget(void *ctx, ArithRef *ref, b32 *isset, Arena *a)
         if (!assoc && !allsub(ref->sub)) {
             // Evaluate an indexed subscript once: the assignment that
             // may follow (a[RANDOM%6]++) reuses this index
-            ref->sub = fmti64(a, arithsubindex(c, x, a, ref->sub));
+            i64 idx = arithsubindex(c, x, a, ref->sub);
+            // and, as bash, the element a negative one counted to here,
+            // however the array grows before the assignment
+            v = lookup(c->sh, ref->name);
+            if (idx<0 && v && v->arr && !v->dyn && idx+amax(v->arr)+1>=0) {
+                idx += amax(v->arr) + 1;
+            }
+            ref->sub = fmti64(a, idx);
         }
         if (assoc && !c->rawsub && openquote(ref->sub)) {
             // As bash: reported (twice) and read as unset
@@ -498,11 +506,22 @@ static Str arithget(void *ctx, ArithRef *ref, b32 *isset, Arena *a)
     return g.value;
 }
 
+static b32 arithgetint(void *ctx, ArithRef *ref, i64 *out)
+{
+    ShellArith *c = (ShellArith *)ctx;
+    Value *v = rawlookup(c->sh, ref->name);
+    if (v && v->hasnum && !v->dyn && !v->arr && !(v->attrs & V_NAMEREF)) {
+        *out = v->num;
+        return 1;
+    }
+    return 0;
+}
+
 static Str arithset(void *ctx, ArithRef *ref, i64 value, Arena *a)
 {
     ShellArith *c = (ShellArith *)ctx;
-    Str v = fmti64(a, value);
     if (ref->hassub) {
+        Str v = fmti64(a, value);
         Value *var = lookup(c->sh, ref->name);
         b32    assoc = isassoc(var);
         if (!ref->sub.len || (assoc && !c->rawsub && openquote(ref->sub))) {
@@ -529,7 +548,7 @@ static Str arithset(void *ctx, ArithRef *ref, i64 value, Arena *a)
         }
         return {};
     }
-    if (!setvar(c->sh, *a, ref->name, v, SV_QUIET)) {
+    if (!setvarint(c->sh, *a, ref->name, value, SV_QUIET|SV_ARITH)) {
         Value *t = lookup(c->sh, ref->name);
         if (!t || !(t->attrs & V_READONLY)) return {};  // reported
         // under set -e bash's err_readonly ends the shell at once
@@ -557,8 +576,810 @@ static void arithoverflow(void *ctx)
     checkstack(((ShellArith *)ctx)->sh);
 }
 
+// Pure-arithmetic bytecode compiler and evaluator for simple expressions
+// without subscripts, cached on Sched outside the journaled store. Any
+// edge case (errors, subscripts, dynamic/nameref/array/readonly/hooked
+// variables, non-decimal values, division by zero) declines to arith().
+enum : u8 {
+    AO_PUSH = 1,
+    AO_LOAD,
+    AO_STORE,
+    AO_PREINC,
+    AO_PREDEC,
+    AO_POSTINC,
+    AO_POSTDEC,
+    AO_OPASSIGN,
+    AO_ADD, AO_SUB, AO_MUL, AO_DIV, AO_MOD,
+    AO_LSH, AO_RSH,
+    AO_LT, AO_LE, AO_GT, AO_GE, AO_EQ, AO_NE,
+    AO_BAND, AO_BXOR, AO_BOR,
+    AO_NEG, AO_NOT, AO_BNOT,
+    AO_POP,
+    AO_JZ,
+    AO_JNZ,
+    AO_JZPOP,
+    AO_JMP,
+    AO_BOOL,
+    AO_ELEM,
+    AO_ELEMSTORE,   // the element writes: target is AO_OPASSIGN's operator
+    AO_ELEMASSIGN,
+    AO_ELEMPREINC,
+    AO_ELEMPREDEC,
+    AO_ELEMPOSTINC,
+    AO_ELEMPOSTDEC,
+};
+
+struct ArithComp {
+    Shell      *sh;
+    ArithCache *out;
+    u8         *p;
+    u8         *end;
+    i32         nwrites;
+    i32         depth;
+    b32         ok;
+};
+
+static void acskip(ArithComp *c)
+{
+    while (c->p < c->end && (*c->p==' ' || *c->p=='\t' || *c->p=='\n')) c->p++;
+}
+
+static i32 acemit(ArithComp *c, u8 op, u8 slot = 0, i32 target = 0, i64 imm = 0)
+{
+    if (!c->ok || c->out->ninst >= ARITH_MAX_INST) {
+        c->ok = 0;
+        return 0;
+    }
+    i32 idx = c->out->ninst++;
+    c->out->inst[idx] = {op, slot, target, imm};
+    return idx;
+}
+
+static u8 acvar(ArithComp *c, Str name)
+{
+    for (u8 i = 0; i < c->out->nvars; i++) {
+        if (c->out->vars[i].name == name) return i;
+    }
+    if (c->out->nvars >= ARITH_MAX_VARS) {
+        c->ok = 0;
+        return 0;
+    }
+    u8 idx = c->out->nvars++;
+    c->out->vars[idx] = {name, hash(name)};
+    return idx;
+}
+
+static b32 acident(ArithComp *c, Str *name)
+{
+    u8 *s = c->p;
+    if (s >= c->end || !arithvarstart(*s)) return 0;
+    u8 *e = s + 1;
+    while (e < c->end && arithnumchar(*e)) e++;
+    if (e < c->end && *e == '[') return 0;  // an element: see accomp_primary
+    c->p  = e;
+    *name = span(s, e);
+    return 1;
+}
+
+// Does an assignment operator, or ++ or --, start at p?
+static b32 acwrites(u8 *p, u8 *end)
+{
+    if (p+1<end && (p[0]=='+' || p[0]=='-') && p[1]==p[0]) return 1;
+    if (p<end && p[0]=='=') return p+1>=end || p[1]!='=';
+    if (p+1<end && p[1]=='=') {
+        switch (p[0]) {
+        case '+': case '-': case '*': case '/': case '%': case '&': case '^': case '|':
+            return 1;
+        }
+    }
+    return p+2<end && p[2]=='=' && p[1]==p[0] && (p[0]=='<' || p[0]=='>');
+}
+
+static void accomp_comma(ArithComp *c);
+static void accomp_assign(ArithComp *c);
+
+// An element, name[sub], at p: emits the subscript, which must not
+// write, and moves past the ']'. Declines a name that is no indexed
+// array now, which would only decline as it runs.
+static b32 acelement(ArithComp *c, u8 *slot)
+{
+    u8 *ns = c->p;
+    u8 *ne = ns + 1;
+    while (ne < c->end && arithnumchar(*ne)) ne++;
+    Str    an  = span(ns, ne);
+    Var   *av  = findvarhash(c->sh, an, hash(an));
+    Value *val = av ? av->top : 0;
+    if (!val || val->dyn || !(val->attrs & V_ARRAY) || (val->attrs & (V_ASSOC|V_NAMEREF))) {
+        return 0;
+    }
+    i32 nw = c->nwrites;
+    c->p = ne + 1;
+    accomp_assign(c);
+    acskip(c);
+    if (!c->ok || c->p>=c->end || *c->p!=']' || c->nwrites!=nw) return 0;
+    c->p++;
+    *slot = acvar(c, an);
+    return 1;
+}
+
+// Is there a name[ at p?
+static b32 acsubscripted(ArithComp *c)
+{
+    u8 *e = c->p;
+    if (e >= c->end || !arithvarstart(*e)) return 0;
+    while (e < c->end && arithnumchar(*e)) e++;
+    return e < c->end && *e == '[';
+}
+
+static void accomp_primary(ArithComp *c)
+{
+    if (!c->ok || ++c->depth > 32) { c->ok = 0; return; }
+    acskip(c);
+    if (c->p >= c->end) { c->ok = 0; c->depth--; return; }
+    u8 ch = *c->p;
+    if (ch == '(') {
+        c->p++;
+        accomp_comma(c);
+        acskip(c);
+        if (!c->ok || c->p >= c->end || *c->p != ')') { c->ok = 0; c->depth--; return; }
+        c->p++;
+    } else if (digit(ch)) {
+        u8 *s = c->p;
+        u8 *e = s;
+        while (e < c->end && (arithnumchar(*e) || *e == '#')) e++;
+        Str tok = span(s, e);
+        i64 v = 0;
+        if (tok.len == 1 && tok[0] == '0') {
+            v = 0;
+        } else if (tok[0] != '0') {
+            u64 u = 0;
+            for (iz i = 0; i < tok.len; i++) {
+                if (!digit(tok[i])) { c->ok = 0; c->depth--; return; }
+                u = u*10 + (u64)(tok[i] - '0');
+            }
+            v = (i64)u;
+        } else {
+            c->ok = 0;
+            c->depth--;
+            return;
+        }
+        c->p = e;
+        acemit(c, AO_PUSH, 0, 0, v);
+    } else if (arithvarstart(ch)) {
+        Str name = {};
+        if (acsubscripted(c)) {
+            u8 slot = 0;
+            if (!acelement(c, &slot)) { c->ok = 0; c->depth--; return; }
+            acskip(c);
+            u8 *q = c->p;
+            if (q+1<c->end && (q[0]=='+' || q[0]=='-') && q[1]==q[0]) {
+                if (hasvarhook(c->out->vars[slot].name)) c->ok = 0;
+                c->p += 2;
+                c->nwrites++;
+                acemit(c, q[0]=='+' ? AO_ELEMPOSTINC : AO_ELEMPOSTDEC, slot);
+            } else if (acwrites(q, c->end)) {
+                c->ok = 0;
+            } else {
+                acemit(c, AO_ELEM, slot);
+            }
+            c->depth--;
+            return;
+        }
+        if (!acident(c, &name)) { c->ok = 0; c->depth--; return; }
+        acskip(c);
+        u8 slot = acvar(c, name);
+        if (c->p + 1 < c->end && c->p[0] == '+' && c->p[1] == '+') {
+            if (hasvarhook(name)) { c->ok = 0; c->depth--; return; }
+            c->p += 2;
+            c->nwrites++;
+            acemit(c, AO_POSTINC, slot);
+        } else if (c->p + 1 < c->end && c->p[0] == '-' && c->p[1] == '-') {
+            if (hasvarhook(name)) { c->ok = 0; c->depth--; return; }
+            c->p += 2;
+            c->nwrites++;
+            acemit(c, AO_POSTDEC, slot);
+        } else {
+            acemit(c, AO_LOAD, slot);
+        }
+    } else {
+        c->ok = 0;
+    }
+    c->depth--;
+}
+
+static void accomp_unary(ArithComp *c)
+{
+    if (!c->ok || ++c->depth > 32) { c->ok = 0; return; }
+    acskip(c);
+    if (c->p >= c->end) { c->ok = 0; c->depth--; return; }
+    if (c->p + 1 < c->end && ((c->p[0] == '+' && c->p[1] == '+') ||
+                              (c->p[0] == '-' && c->p[1] == '-'))) {
+        u8 op = c->p[0] == '+' ? AO_PREINC : AO_PREDEC;
+        c->p += 2;
+        acskip(c);
+        Str name = {};
+        if (acsubscripted(c)) {
+            u8 slot = 0;
+            if (!acelement(c, &slot) || hasvarhook(c->out->vars[slot].name)) {
+                c->ok = 0;
+                c->depth--;
+                return;
+            }
+            c->nwrites++;
+            acemit(c, op==AO_PREINC ? AO_ELEMPREINC : AO_ELEMPREDEC, slot);
+        } else {
+            if (!acident(c, &name) || hasvarhook(name)) { c->ok = 0; c->depth--; return; }
+            c->nwrites++;
+            acemit(c, op, acvar(c, name));
+        }
+    } else if (*c->p == '+') {
+        c->p++;
+        accomp_unary(c);
+    } else if (*c->p == '-') {
+        c->p++;
+        accomp_unary(c);
+        acemit(c, AO_NEG);
+    } else if (*c->p == '!') {
+        c->p++;
+        accomp_unary(c);
+        acemit(c, AO_NOT);
+    } else if (*c->p == '~') {
+        c->p++;
+        accomp_unary(c);
+        acemit(c, AO_BNOT);
+    } else {
+        accomp_primary(c);
+    }
+    c->depth--;
+}
+
+static void accomp_mul(ArithComp *c)
+{
+    accomp_unary(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p >= c->end) break;
+        if (c->p[0] == '*' && c->p + 1 < c->end && c->p[1] == '*') { c->ok = 0; return; }
+        if (c->p + 1 < c->end && c->p[1] == '=') break;
+        u8 op = 0;
+        if (*c->p == '*')      op = AO_MUL;
+        else if (*c->p == '/') op = AO_DIV;
+        else if (*c->p == '%') op = AO_MOD;
+        else break;
+        c->p++;
+        accomp_unary(c);
+        acemit(c, op);
+    }
+}
+
+static void accomp_add(ArithComp *c)
+{
+    accomp_mul(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p >= c->end) break;
+        if (c->p + 1 < c->end && (c->p[1] == '=' || c->p[1] == c->p[0])) break;
+        u8 op = 0;
+        if (*c->p == '+')      op = AO_ADD;
+        else if (*c->p == '-') op = AO_SUB;
+        else break;
+        c->p++;
+        accomp_mul(c);
+        acemit(c, op);
+    }
+}
+
+static void accomp_shift(ArithComp *c)
+{
+    accomp_add(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p + 1 >= c->end) break;
+        if (c->p + 2 < c->end && c->p[2] == '=') break;
+        u8 op = 0;
+        if (c->p[0] == '<' && c->p[1] == '<')      op = AO_LSH;
+        else if (c->p[0] == '>' && c->p[1] == '>') op = AO_RSH;
+        else break;
+        c->p += 2;
+        accomp_add(c);
+        acemit(c, op);
+    }
+}
+
+static void accomp_rel(ArithComp *c)
+{
+    accomp_shift(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p >= c->end) break;
+        u8 op = 0;
+        if (c->p + 1 < c->end && c->p[0] == '<' && c->p[1] == '=')      { op = AO_LE; c->p += 2; }
+        else if (c->p + 1 < c->end && c->p[0] == '>' && c->p[1] == '=') { op = AO_GE; c->p += 2; }
+        else if (*c->p == '<' && (c->p + 1 >= c->end || c->p[1] != '<')) { op = AO_LT; c->p++; }
+        else if (*c->p == '>' && (c->p + 1 >= c->end || c->p[1] != '>')) { op = AO_GT; c->p++; }
+        else break;
+        accomp_shift(c);
+        acemit(c, op);
+    }
+}
+
+static void accomp_eq(ArithComp *c)
+{
+    accomp_rel(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p + 1 >= c->end) break;
+        u8 op = 0;
+        if (c->p[0] == '=' && c->p[1] == '=')      { op = AO_EQ; c->p += 2; }
+        else if (c->p[0] == '!' && c->p[1] == '=') { op = AO_NE; c->p += 2; }
+        else break;
+        accomp_rel(c);
+        acemit(c, op);
+    }
+}
+
+static void accomp_band(ArithComp *c)
+{
+    accomp_eq(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p >= c->end || *c->p != '&') break;
+        if (c->p + 1 < c->end && (c->p[1] == '&' || c->p[1] == '=')) break;
+        c->p++;
+        accomp_eq(c);
+        acemit(c, AO_BAND);
+    }
+}
+
+static void accomp_bxor(ArithComp *c)
+{
+    accomp_band(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p >= c->end || *c->p != '^') break;
+        if (c->p + 1 < c->end && c->p[1] == '=') break;
+        c->p++;
+        accomp_band(c);
+        acemit(c, AO_BXOR);
+    }
+}
+
+static void accomp_bor(ArithComp *c)
+{
+    accomp_bxor(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p >= c->end || *c->p != '|') break;
+        if (c->p + 1 < c->end && (c->p[1] == '|' || c->p[1] == '=')) break;
+        c->p++;
+        accomp_bxor(c);
+        acemit(c, AO_BOR);
+    }
+}
+
+static void accomp_land(ArithComp *c)
+{
+    accomp_bor(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p + 1 >= c->end || c->p[0] != '&' || c->p[1] != '&') break;
+        c->p += 2;
+        i32 j = acemit(c, AO_JZ);
+        accomp_bor(c);
+        acemit(c, AO_BOOL);
+        if (c->ok) c->out->inst[j].target = c->out->ninst;
+    }
+}
+
+static void accomp_lor(ArithComp *c)
+{
+    accomp_land(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p + 1 >= c->end || c->p[0] != '|' || c->p[1] != '|') break;
+        c->p += 2;
+        i32 j = acemit(c, AO_JNZ);
+        accomp_land(c);
+        acemit(c, AO_BOOL);
+        if (c->ok) c->out->inst[j].target = c->out->ninst;
+    }
+}
+
+static void accomp_cond(ArithComp *c)
+{
+    accomp_lor(c);
+    if (!c->ok) return;
+    acskip(c);
+    if (c->p < c->end && *c->p == '?') {
+        c->p++;
+        i32 jz = acemit(c, AO_JZPOP);
+        accomp_comma(c);
+        acskip(c);
+        if (!c->ok || c->p >= c->end || *c->p != ':') { c->ok = 0; return; }
+        c->p++;
+        i32 jmp = acemit(c, AO_JMP);
+        if (c->ok) c->out->inst[jz].target = c->out->ninst;
+        accomp_cond(c);
+        if (c->ok) c->out->inst[jmp].target = c->out->ninst;
+    }
+}
+
+// The assignment operator at p, past which it moves, or 0.
+static u8 acassignop(ArithComp *c)
+{
+    u8 *p = c->p;
+    if (p < c->end && p[0] == '=' && (p+1 >= c->end || p[1] != '=')) {
+        c->p += 1;
+        return AO_STORE;
+    } else if (p+1 < c->end && p[1] == '=' &&
+               (p[0]=='+' || p[0]=='-' || p[0]=='*' || p[0]=='/' ||
+                p[0]=='%' || p[0]=='&' || p[0]=='^' || p[0]=='|')) {
+        c->p += 2;
+        return p[0];
+    } else if (p+2 < c->end && p[2] == '=' &&
+               ((p[0]=='<' && p[1]=='<') || (p[0]=='>' && p[1]=='>'))) {
+        c->p += 3;
+        return p[0] == '<' ? AO_LSH : AO_RSH;
+    }
+    return 0;
+}
+
+static void accomp_assign(ArithComp *c)
+{
+    acskip(c);
+    u8 *save = c->p;
+    if (save < c->end && arithvarstart(*save)) {
+        Str name = {};
+        if (acsubscripted(c)) {
+            // name[sub] op= value, or else compile it again as a value
+            i32 ninst = c->out->ninst, nwrites = c->nwrites;
+            u8  nvars = c->out->nvars;
+            u8  slot  = 0;
+            if (acelement(c, &slot)) {
+                acskip(c);
+                u8 op = acassignop(c);
+                if (op) {
+                    if (hasvarhook(c->out->vars[slot].name)) { c->ok = 0; return; }
+                    accomp_assign(c);
+                    c->nwrites++;
+                    if (op == AO_STORE) {
+                        acemit(c, AO_ELEMSTORE, slot);
+                    } else {
+                        acemit(c, AO_ELEMASSIGN, slot, (i32)op);
+                    }
+                    return;
+                }
+            }
+            if (!c->ok) return;
+            c->out->ninst = ninst;
+            c->out->nvars = nvars;
+            c->nwrites    = nwrites;
+        } else if (acident(c, &name)) {
+            acskip(c);
+            u8 op = acassignop(c);
+            if (op) {
+                if (hasvarhook(name)) { c->ok = 0; return; }
+                u8 slot = acvar(c, name);
+                accomp_assign(c);
+                c->nwrites++;
+                if (op == AO_STORE) {
+                    acemit(c, AO_STORE, slot);
+                } else {
+                    acemit(c, AO_OPASSIGN, slot, (i32)op);
+                }
+                return;
+            }
+        }
+        c->p = save;
+    }
+    accomp_cond(c);
+}
+
+static void accomp_comma(ArithComp *c)
+{
+    accomp_assign(c);
+    while (c->ok) {
+        acskip(c);
+        if (c->p >= c->end || *c->p != ',') break;
+        c->p++;
+        acemit(c, AO_POP);
+        accomp_assign(c);
+    }
+}
+
+static b32 arithfastload(Shell *sh, Str name, u64 h, i64 *out)
+{
+    Var *v = findvarhash(sh, name, h);
+    if (!v || !v->top) {
+        if (sh->opt[O_NOUNSET]) return 0;
+        *out = 0;
+        return 1;
+    }
+    Value *val = v->top;
+    if (val->dyn || val->arr || (val->attrs & V_NAMEREF)) return 0;
+    if (val->hasnum) {
+        *out = val->num;
+        return 1;
+    }
+    if (!val->str.data) {
+        if (sh->opt[O_NOUNSET]) return 0;
+        *out = 0;
+        return 1;
+    }
+    if (!val->str.len) {
+        *out = 0;
+        return 1;
+    }
+    return parsecani64(val->str, out);
+}
+
+static b32 arithfaststore(Shell *sh, Str name, u64 h, i64 num)
+{
+    Store *st = sh->store;
+    Var   *v  = findvarhash(sh, name, h);
+    if (!v) v = upsertvar(sh, name);
+    Value *val = v->top;
+    if (val) {
+        if (val->dyn || val->arr || anyref(val) ||
+                (val->attrs & (V_READONLY|V_NAMEREF|V_LOWER|V_UPPER|V_CAPITAL|V_NOASSIGN))) {
+            return 0;
+        }
+        if ((byte *)val < st->mark) val = ownvalue(sh, &v->top);
+        if (val->str.data) {
+            if ((byte *)val->str.data >= st->mark) sfreestr(st, val->str);
+            val->str = {};
+        }
+    } else {
+        val = (Value *)salloc(st, sizeof(Value));
+        jset(st, &v->top, val);
+    }
+    val->num    = num;
+    val->hasnum = 1;
+    if (sh->opt[O_ALLEXPORT]) val->attrs |= V_EXPORT;
+    if (val->attrs & V_EXPORT) sh->exportgen++;
+    return 1;
+}
+
+static b32 acapply(i32 op, i64 oldv, i64 rhs, i64 *out)
+{
+    switch (op) {
+    case '+': *out = (i64)((u64)oldv + (u64)rhs); break;
+    case '-': *out = (i64)((u64)oldv - (u64)rhs); break;
+    case '*': *out = (i64)((u64)oldv * (u64)rhs); break;
+    case '/': if (!rhs) return 0; *out = arithdiv('/', oldv, rhs); break;
+    case '%': if (!rhs) return 0; *out = arithdiv('%', oldv, rhs); break;
+    case '&': *out = oldv & rhs; break;
+    case '^': *out = oldv ^ rhs; break;
+    case '|': *out = oldv | rhs; break;
+    case AO_LSH: *out = arithshift(AR_LSH, oldv, rhs); break;
+    case AO_RSH: *out = arithshift(AR_RSH, oldv, rhs); break;
+    default: return 0;
+    }
+    return 1;
+}
+
+// The element writes. Only of an indexed array that setelem stores as
+// given, at an index from the start, and from a canonical integer.
+static b32 arithfastelem(Shell *sh, Arena scratch, ArithInst ins, Str name, u64 h,
+                         i64 idx, i64 rhs, i64 *out)
+{
+    Var   *v   = findvarhash(sh, name, h);
+    Value *val = v ? v->top : 0;
+    if (!val || val->dyn || idx<0 || !(val->attrs & V_ARRAY) || anyref(val) ||
+            (val->attrs & (V_ASSOC|V_READONLY|V_INTEGER|V_LOWER|V_UPPER|
+                           V_CAPITAL|V_NOASSIGN))) {
+        return 0;
+    }
+    i64 oldv = 0, newv = rhs;
+    if (ins.op != AO_ELEMSTORE) {
+        Str *el = val->arr ? aget(val->arr, idx) : 0;
+        if (!el) {
+            if (sh->opt[O_NOUNSET]) return 0;
+        } else if (!el->len || !parsecani64(*el, &oldv)) {
+            return 0;
+        }
+        switch (ins.op) {
+        case AO_ELEMASSIGN:
+            if (!acapply(ins.target, oldv, rhs, &newv)) return 0;
+            break;
+        case AO_ELEMPREINC:
+        case AO_ELEMPOSTINC:
+            newv = (i64)((u64)oldv + 1);
+            break;
+        default:
+            newv = (i64)((u64)oldv - 1);
+        }
+    }
+    Str text = fmti64(&scratch, newv);
+    if (!setelem(sh, scratch, name, idx, {}, text, SV_QUIET)) return 0;
+    *out = ins.op==AO_ELEMPOSTINC || ins.op==AO_ELEMPOSTDEC ? oldv : newv;
+    return 1;
+}
+
+static b32 arithfast(Shell *sh, Arena scratch, Str expr, i64 *out)
+{
+    if (!expr.len || expr.len > ARITH_MAX_EXPR || sh->arith) return 0;
+    Sched *s = sh->sched;
+    if (!s) return 0;
+    if (!s->arith) {
+        iz need = ARITH_CACHE_N * (iz)sizeof(ArithCache);
+        byte *limit = s->a.mem ? s->a.mem->limit : s->a.end;
+        if (limit - s->a.beg < 4*need) return 0;
+        s->arith = alloc<ArithCache>(&s->a, ARITH_CACHE_N);
+    }
+    u64 h = hash(expr);
+    ArithCache *e = 0;
+    for (i32 i = 0; i < ARITH_CACHE_N; i++) {
+        ArithCache *c = s->arith + i;
+        if (c->valid && c->hash == h && c->len == expr.len &&
+                compare(Str{c->expr, c->len}, expr) == 0) {
+            e = c;
+            break;
+        }
+    }
+    if (!e) {
+        e = s->arith + s->nextarith;
+        s->nextarith = (s->nextarith + 1) % ARITH_CACHE_N;
+        copybytes(e->expr, expr.data, expr.len);
+        e->hash  = h;
+        e->len   = (i32)expr.len;
+        e->ninst = 0;
+        e->nvars = 0;
+        ArithComp comp = {};
+        comp.sh  = sh;
+        comp.out = e;
+        comp.p   = e->expr;
+        comp.end = e->expr + e->len;
+        comp.ok  = 1;
+        accomp_comma(&comp);
+        acskip(&comp);
+        b32 safe = comp.ok && comp.p == comp.end && e->ninst > 0 &&
+                   (comp.nwrites == 0 ||
+                    (comp.nwrites == 1 &&
+                     (e->ninst == 1 ||
+                      e->inst[e->ninst-1].op == AO_STORE ||
+                      e->inst[e->ninst-1].op == AO_OPASSIGN ||
+                      e->inst[e->ninst-1].op >= AO_ELEMSTORE)));
+        e->valid  = safe ? 1 : 2;
+        e->misses = 0;
+    }
+    if (e->valid != 1) return 0;
+
+    i64 stk[ARITH_MAX_INST];
+    i32 sp = 0;
+    i32 n  = e->ninst;
+    for (i32 pc = 0; pc < n; pc++) {
+        ArithInst ins = e->inst[pc];
+        switch (ins.op) {
+        case AO_PUSH:
+            stk[sp++] = ins.imm;
+            break;
+        case AO_LOAD: {
+            ArithVar vr = e->vars[ins.slot];
+            i64 v = 0;
+            if (!arithfastload(sh, vr.name, vr.hash, &v)) return 0;
+            stk[sp++] = v;
+        } break;
+        case AO_STORE: {
+            ArithVar vr = e->vars[ins.slot];
+            i64 v = stk[sp - 1];
+            if (!arithfaststore(sh, vr.name, vr.hash, v)) return 0;
+        } break;
+        case AO_PREINC:
+        case AO_PREDEC:
+        case AO_POSTINC:
+        case AO_POSTDEC: {
+            ArithVar vr = e->vars[ins.slot];
+            i64 oldv = 0;
+            if (!arithfastload(sh, vr.name, vr.hash, &oldv)) return 0;
+            i64 newv = (ins.op == AO_PREINC || ins.op == AO_POSTINC)
+                       ? (i64)((u64)oldv + 1ULL) : (i64)((u64)oldv - 1ULL);
+            if (!arithfaststore(sh, vr.name, vr.hash, newv)) return 0;
+            stk[sp++] = (ins.op == AO_POSTINC || ins.op == AO_POSTDEC) ? oldv : newv;
+        } break;
+        case AO_OPASSIGN: {
+            ArithVar vr = e->vars[ins.slot];
+            i64 rhs  = stk[sp - 1];
+            i64 oldv = 0;
+            if (!arithfastload(sh, vr.name, vr.hash, &oldv)) return 0;
+            i64 newv = 0;
+            if (!acapply(ins.target, oldv, rhs, &newv)) return 0;
+            if (!arithfaststore(sh, vr.name, vr.hash, newv)) return 0;
+            stk[sp - 1] = newv;
+        } break;
+        case AO_ADD:  sp--; stk[sp-1] = (i64)((u64)stk[sp-1] + (u64)stk[sp]); break;
+        case AO_SUB:  sp--; stk[sp-1] = (i64)((u64)stk[sp-1] - (u64)stk[sp]); break;
+        case AO_MUL:  sp--; stk[sp-1] = (i64)((u64)stk[sp-1] * (u64)stk[sp]); break;
+        case AO_DIV:  sp--; if (!stk[sp]) return 0; stk[sp-1] = arithdiv('/', stk[sp-1], stk[sp]); break;
+        case AO_MOD:  sp--; if (!stk[sp]) return 0; stk[sp-1] = arithdiv('%', stk[sp-1], stk[sp]); break;
+        case AO_LSH:  sp--; stk[sp-1] = arithshift(AR_LSH, stk[sp-1], stk[sp]); break;
+        case AO_RSH:  sp--; stk[sp-1] = arithshift(AR_RSH, stk[sp-1], stk[sp]); break;
+        case AO_LT:   sp--; stk[sp-1] = stk[sp-1] <  stk[sp]; break;
+        case AO_LE:   sp--; stk[sp-1] = stk[sp-1] <= stk[sp]; break;
+        case AO_GT:   sp--; stk[sp-1] = stk[sp-1] >  stk[sp]; break;
+        case AO_GE:   sp--; stk[sp-1] = stk[sp-1] >= stk[sp]; break;
+        case AO_EQ:   sp--; stk[sp-1] = stk[sp-1] == stk[sp]; break;
+        case AO_NE:   sp--; stk[sp-1] = stk[sp-1] != stk[sp]; break;
+        case AO_BAND: sp--; stk[sp-1] = stk[sp-1] &  stk[sp]; break;
+        case AO_BXOR: sp--; stk[sp-1] = stk[sp-1] ^  stk[sp]; break;
+        case AO_BOR:  sp--; stk[sp-1] = stk[sp-1] |  stk[sp]; break;
+        case AO_NEG:  stk[sp-1] = (i64)(0ULL - (u64)stk[sp-1]); break;
+        case AO_NOT:  stk[sp-1] = !stk[sp-1]; break;
+        case AO_BNOT: stk[sp-1] = ~stk[sp-1]; break;
+        case AO_POP:  sp--; break;
+        case AO_JZ:
+            if (!stk[sp-1]) { stk[sp-1] = 0; pc = ins.target - 1; }
+            else sp--;
+            break;
+        case AO_JNZ:
+            if (stk[sp-1]) { stk[sp-1] = 1; pc = ins.target - 1; }
+            else sp--;
+            break;
+        case AO_JZPOP:
+            if (!stk[--sp]) pc = ins.target - 1;
+            break;
+        case AO_JMP:
+            pc = ins.target - 1;
+            break;
+        case AO_BOOL:
+            stk[sp-1] = stk[sp-1] != 0;
+            break;
+        case AO_ELEM: {
+            // Only a set element of an indexed array holding a canonical
+            // integer: arith() evaluates anything else as an expression,
+            // counts negative indices from the end, and reports unset ones.
+            ArithVar vr  = e->vars[ins.slot];
+            i64      idx = stk[sp-1];
+            Var     *v   = findvarhash(sh, vr.name, vr.hash);
+            Value   *val = v ? v->top : 0;
+            // An expression that keeps declining, such as one reading an
+            // associative array, stops trying: its bytecode would only
+            // run before arith() each time.
+            Str *el  = 0;
+            i64  num = 0;
+            if (val && !val->dyn && val->arr && idx>=0 &&
+                    !(val->attrs & (V_NAMEREF|V_ASSOC)) && (val->attrs & V_ARRAY)) {
+                el = aget(val->arr, idx);
+            }
+            if (!el || !el->len || !parsecani64(*el, &num)) {
+                if (++e->misses >= 4) e->valid = 2;
+                return 0;
+            }
+            stk[sp-1] = num;
+        } break;
+        case AO_ELEMSTORE:
+        case AO_ELEMASSIGN:
+        case AO_ELEMPREINC:
+        case AO_ELEMPREDEC:
+        case AO_ELEMPOSTINC:
+        case AO_ELEMPOSTDEC: {
+            ArithVar vr  = e->vars[ins.slot];
+            i64      rhs = 0;
+            if (ins.op==AO_ELEMSTORE || ins.op==AO_ELEMASSIGN) rhs = stk[--sp];
+            if (!arithfastelem(sh, scratch, ins, vr.name, vr.hash, stk[sp-1],
+                               rhs, &stk[sp-1])) {
+                if (++e->misses >= 4) e->valid = 2;
+                return 0;
+            }
+        } break;
+        default:
+            return 0;
+        }
+    }
+    *out = stk[sp - 1];
+    return 1;
+}
+
 static Arith arithrun(Shell *sh, Arena *a, Str expr, b32 *readonly, Str who = {})
 {
+    i64 fastval = 0;
+    if (arithfast(sh, *a, expr, &fastval)) {
+        Arith r = {};
+        r.value = fastval;
+        r.ok    = 1;
+        *readonly = 0;
+        return r;
+    }
     ShellArith c = {};
     c.sh     = sh;
     c.a      = a;
@@ -567,6 +1388,7 @@ static Arith arithrun(Shell *sh, Arena *a, Str expr, b32 *readonly, Str who = {}
     ArithEnv env = {};
     env.ctx     = &c;
     env.get     = arithget;
+    env.getint  = arithgetint;
     env.set     = arithset;
     env.nounset = sh->opt[O_NOUNSET];
     if (who == "let") env.literalsub = arithliteralsub;
@@ -806,7 +1628,7 @@ static void runjob(Shell *sh, SubJob *j, Arena scratch)
         sh->staleredir = j->stale;
         sh->oneshot    = 2;
         runsource(sh, j->src, "command substitution", scratch, 0, j->line,
-                  0, 0, j->comsub);
+                  0, 0, j->comsub ? 2 : 0);
         break;
     case SUB_FUNSUB:
         runsource(sh, j->src, sh->iname, scratch, 0, sh->line, 0, 0, 1);
@@ -874,8 +1696,7 @@ static void cfatalstatus(Shell *sh, Escape *e)
 [[gnu::noinline]]
 static i32 subshell(Shell *sh, SubJob *j, Arena scratch, Buf *cap)
 {
-    Shell    *saved = alloc<Shell>(&scratch);  // large: not on the stack
-    *saved = *sh;
+    Shell    *saved = alloccopy(&scratch, sh);  // large: not on the stack
     Watermark w     = storeenter(sh->store);
     // An escape ends the level: its EXIT trap runs amid what the
     // abandoned frames left, as bash's does, then saved restores all
@@ -1051,6 +1872,42 @@ static Word *fileread(Shell *sh, Arena *a, Str src)
 {
     Str t = trim(src);
     if (!t.len || t[0]!='<') return {};
+    if (t.len>1 && (t[1]=='<' || t[1]=='>' || t[1]=='&')) return {};
+    iz i = 1;
+    for (; i<t.len && (t[i]==' ' || t[i]=='\t'); i++) {}
+    if (i < t.len) {
+        Str w = cuthead(t, i);
+        if (w.len>=2 && w[0]=='\'' && w[w.len-1]=='\'') {
+            b32 ok = 1;
+            for (iz k = 1; ok && k < w.len-1; k++) {
+                u8 c = w[k];
+                ok = c!='\'' && c!='\n' && c!='\r' && c!=0;
+            }
+            if (ok) return newword(a, w, W_QUOTED);
+        } else if (w.len>=2 && w[0]=='"' && w[w.len-1]=='"') {
+            b32 ok = 1, dollar = 0;
+            for (iz k = 1; ok && k < w.len-1; k++) {
+                u8 c = w[k];
+                if (c == '$') dollar = 1;
+                else if (c=='"' || c=='\\' || c=='`' || c=='(' || c=='{' ||
+                         c=='\n' || c=='\r' || c==0) ok = 0;
+            }
+            if (ok) return newword(a, w, W_QUOTED | (dollar ? W_HASDOLLAR : 0));
+        } else {
+            b32 ok = 1, dollar = 0;
+            for (iz k = 0; ok && k < w.len; k++) {
+                u8 c = w[k];
+                if (c == '$') {
+                    dollar = 1;
+                } else if (c<=' ' || c=='|' || c=='&' || c==';' || c=='(' || c==')' ||
+                           c=='<' || c=='>' || c=='\'' || c=='"' || c=='\\' || c=='`' ||
+                           c=='#' || c=='=' || c=='{' || c=='}') {
+                    ok = 0;
+                }
+            }
+            if (ok) return newword(a, w, dollar ? W_HASDOLLAR : 0);
+        }
+    }
     Arena tmp = *a;
     Lexer *L = newlexer(&tmp, t);
     parselimit(sh, L);
@@ -1116,6 +1973,242 @@ static void endcapture(Shell *sh, Capture *c, Arena scratch)
     }
 }
 
+// A plain $name, ${name}, $1 or ${1} for plainecho. Advances *ip past
+// it and returns its value; false for anything else, or a nounset error.
+static b32 plainparam(Shell *sh, Arena *a, Str src, iz *ip, Str *v)
+{
+    iz i = *ip;
+    if (i==src.len || src[i]!='$') return 0;
+    i++;
+    if (i == src.len) return 0;
+    b32 brace = src[i]=='{';
+    if (brace) i++;
+    if (i == src.len) return 0;
+    if (digit(src[i])) {
+        iz beg = i;
+        if (brace) {
+            while (i<src.len && digit(src[i])) i++;
+        } else {
+            i++;
+        }
+        i64 n = 0;
+        for (iz k = beg; k < i; k++) {
+            if (n < (1<<20)) n = n*10 + (src[k] - '0');
+        }
+        if (brace) {
+            if (i==src.len || src[i++]!='}') return 0;
+        }
+        if (!n) return 0;
+        if (n <= sh->args.n) {
+            *v  = sh->args.v[n-1];
+            *ip = i;
+            return 1;
+        }
+        if (sh->opt[O_NOUNSET]) return 0;
+        *v  = {};
+        *ip = i;
+        return 1;
+    }
+    if (!(src[i]=='_' || (u8)((src[i]|32)-'a')<26)) return 0;
+    iz beg = i;
+    while (i<src.len && (src[i]=='_' || digit(src[i]) ||
+                         (u8)((src[i]|32)-'a')<26)) {
+        i++;
+    }
+    Str name = span(src.data+beg, src.data+i);
+    if (brace) {
+        if (i==src.len || src[i++]!='}') return 0;
+    }
+    Var   *var = findvar(sh, name);
+    Value *val = var ? var->top : 0;
+    if (val && (val->arr || val->dyn || (val->attrs & (V_NAMEREF|V_ARRAY|V_ASSOC)))) {
+        return 0;
+    }
+    if (!val || (!val->str.data && !val->hasnum)) {
+        if (sh->opt[O_NOUNSET]) return 0;
+        if (val && (val->attrs & ~(u32)(V_LOCAL|V_TEMP))) return 0;
+        *v  = {};
+        *ip = i;
+        return 1;
+    }
+    *v  = valstr(a, val);
+    *ip = i;
+    return 1;
+}
+
+// printf's output for plainecho: a format of literal text, %s, %d, %%
+// and the escapes \n, \t and \\, over arguments that %d takes as
+// written. False for anything else.
+static b32 plainformat(Buf *b, Str fmt, Slice<Str> args, iz next)
+{
+    for (;;) {
+        iz taken = next;
+        for (iz i = 0; i < fmt.len; i++) {
+            u8 c = fmt[i];
+            if (c!='%' && c!='\\') {
+                putbyte(b, c);
+                continue;
+            }
+            if (++i == fmt.len) return 0;
+            u8 d = fmt[i];
+            if (c == '\\') {
+                if (d!='n' && d!='t' && d!='\\') return 0;
+                putbyte(b, d=='n' ? '\n' : d=='t' ? '\t' : '\\');
+            } else if (d == '%') {
+                putbyte(b, '%');
+            } else if (d == 's') {
+                if (next < args.len) print(b, args[next++]);
+            } else if (d == 'd') {
+                i64 n;
+                if (next == args.len) {
+                    putbyte(b, '0');
+                } else if (parsecani64(args[next], &n)) {
+                    print(b, args[next++]);
+                } else {
+                    return 0;
+                }
+            } else {
+                return 0;
+            }
+        }
+        // The format again while arguments remain, if it takes any
+        if (next==args.len || next==taken) return 1;
+    }
+}
+
+// $(echo ...) or $(printf ...) that needs no subshell: literal words, quotes, unquoted
+// words without globbing, and plain variables of scalars, so that
+// expanding them has no side effect and cannot fail. Anything that could
+// tell the difference declines.
+static b32 plainecho(Shell *sh, Arena *a, Str src, Str *out)
+{
+    iz i = 0;
+    while (i<src.len && src[i]==' ') i++;
+    Str head   = cuthead(src, i);
+    b32 printf = startswith(head, "printf ");
+    Str name   = printf ? Str("printf") : Str("echo");
+    if (!startswith(head, name)) return 0;
+    i += name.len;
+    if (i<src.len && src[i]!=' ') return 0;
+    if (printf) {
+        // Only a quoted literal for the format, so that its escapes are
+        // as written
+        while (i<src.len && src[i]==' ') i++;
+        if (i==src.len || (src[i]!='\'' && src[i]!='"')) return 0;
+        iz e = i + 1;
+        while (e<src.len && src[e]!=src[i] && src[e]!='$') e++;
+        if (e==src.len || src[e]!=src[i] || e==i+1 || src[i+1]=='-' ||
+                (e+1<src.len && src[e+1]!=' ')) {
+            return 0;
+        }
+    }
+    if (sh->trapacts || sh->jobs || sh->prettyprint || sh->dumpstrings ||
+            sh->opt[O_XTRACE] || sh->opt[O_VERBOSE] || sh->opt[O_NOEXEC] ||
+            sh->opt[O_POSIX] || sh->shopt[S_XPG_ECHO] ||
+            (sh->shopt[S_EXPAND_ALIASES] && sh->aliases) ||
+            !findbuiltin(sh, name) || (sh->funcs && findfunc(sh, name))) {
+        return 0;
+    }
+    Arena tmp = *a;
+    Slice<Str> args = {};
+    b32 ifschecked = 0, ifsok = 0;
+    for (;;) {
+        while (i<src.len && src[i]==' ') i++;
+        if (i == src.len) break;
+        Buf cur(&tmp, 32);
+        b32 have = 0;
+        while (i<src.len && src[i]!=' ') {
+            u8 c = src[i++];
+            if (c == '\'') {
+                have = 1;
+                for (;; i++) {
+                    if (i==src.len || src[i]=='\r' || src[i]=='\n') return 0;
+                    if (src[i] == '\'') break;
+                    putbyte(&cur, src[i]);
+                }
+                i++;
+            } else if (c == '"') {
+                have = 1;
+                for (;;) {
+                    if (i == src.len) return 0;
+                    u8 d = src[i++];
+                    if (d == '"') break;
+                    if (d=='\\' && printf && i<src.len && (src[i]=='n' || src[i]=='t')) {
+                        // kept inside double quotes, for the format
+                    } else if (d=='\\' || d=='`' || d=='\r' || d=='\n') {
+                        return 0;
+                    }
+                    if (d == '$') {
+                        i--;
+                        Str v;
+                        if (!plainparam(sh, &tmp, src, &i, &v)) return 0;
+                        print(&cur, v);
+                    } else {
+                        putbyte(&cur, d);
+                    }
+                }
+            } else if (c == '$') {
+                i--;
+                Str v;
+                if (!plainparam(sh, &tmp, src, &i, &v)) return 0;
+                if (!ifschecked) {
+                    b32 set;
+                    ifsok = ifsvalue(sh, &tmp, &set) == " \t\n";
+                    ifschecked = 1;
+                }
+                if (!ifsok) return 0;
+                for (iz k = 0; k < v.len; k++) {
+                    u8 d = v[k];
+                    if (d==' ' || d=='\t' || d=='\n') {
+                        if (have) {
+                            args = push(&tmp, args, finish(&cur));
+                            cur  = Buf(&tmp, 32);
+                            have = 0;
+                        }
+                    } else {
+                        if (d=='*' || d=='?' || d=='[' || d=='\\' || d=='(') {
+                            return 0;
+                        }
+                        putbyte(&cur, d);
+                        have = 1;
+                    }
+                }
+            } else if (digit(c) || (u8)((c|32)-'a')<26 || c=='_' || c=='.' ||
+                       c=='/' || c==':' || c==',' || c=='+' || c=='@' ||
+                       c=='%' || c=='=' || c=='-') {
+                putbyte(&cur, c);
+                have = 1;
+            } else {
+                return 0;
+            }
+        }
+        if (have) args = push(&tmp, args, finish(&cur));
+    }
+    if (printf) {
+        Buf b(&tmp, 64);
+        if (!plainformat(&b, args[0], args, 1)) return 0;
+        *out = finish(&b);
+        *a = tmp;
+        return 1;
+    }
+    b32 newline = 1;
+    iz  first = 0;
+    while (first<args.len && args[first]=="-n") {
+        newline = 0;
+        first++;
+    }
+    if (first<args.len && args[first].len && args[first][0]=='-') return 0;
+    Buf b(&tmp, 64);
+    for (iz k = first; k < args.len; k++) {
+        if (k > first) putbyte(&b, ' ');
+        print(&b, args[k]);
+    }
+    if (newline) putbyte(&b, '\n');
+    *out = finish(&b);
+    *a = tmp;
+    return 1;
+}
+
 // Run a command substitution and return its output, without trailing
 // newlines. kind: 0 $(...), 1 `...`, 2 ${ ...; }.
 static Str runcapture(Shell *sh, Arena *a, Str src, b32 kind)
@@ -1130,6 +2223,13 @@ static Str runcapture(Shell *sh, Arena *a, Str src, b32 kind)
             sh->lexer->redirline = stale;
             sh->lexer->pst &= ~PST_COMPASSIGN;
         }
+    }
+    Str echoed;
+    if (kind==0 && plainecho(sh, a, src, &echoed)) {
+        sh->status = 0;
+        takeossigs(sh);
+        sigfatal(sh);
+        return capresult(sh, *a, echoed);
     }
     if (kind != 2) {
         Word *word = fileread(sh, a, src);
@@ -1324,6 +2424,31 @@ static i32 createflags(Shell *sh)
     return sh->umaskmod ? OF_EXACT : 0;
 }
 
+// The File that every write-only open of /dev/null shares, opened once
+// and never closed: opening, classifying and closing a NUL handle costs
+// more than many a builtin's whole run. It lives with the scheduler,
+// outside every store, so that neither a subshell's rollback nor a
+// vproc's end can free it, and its own reference keeps it open. Vprocs
+// and images copy it like any other File. Since it is never closed, the
+// write-error fields builtins leave on it go unread, and it records no
+// open flags but OF_WRITE. Null if NUL cannot be opened, which the
+// caller's own open then reports.
+static File *nullsink(Shell *sh, Arena *a)
+{
+    Sched *s = sh->sched;
+    if (!s->nullsink) {
+        Opened o = os_open(sh->os, *a, "//./NUL", OF_WRITE|W_REDIRECT, 0);
+        if (o.err) return 0;
+        File *f  = alloc<File>(&s->a);
+        f->kind  = F_OS;
+        f->flags = OF_WRITE;
+        f->refs  = 1;
+        f->h     = o.h;
+        s->nullsink = f;
+    }
+    return s->nullsink;
+}
+
 // openfile in the Windows modes, where the shell resolves the virtual
 // files: /dev/fd/N and /proc/self/fd/N are its own descriptors, /dev/tty
 // the console, and the /proc files it knows are text.
@@ -1332,6 +2457,15 @@ static File *openwin(Shell *sh, Arena *a, Str name, i32 flags)
     PathRes r    = resolve(sh, a, name);
     Str     path = r.native;
     i32     err  = 0;
+    if constexpr (!LIBMODE) {
+        if (r.ok && r.kind==PK_NULL && (flags&(OF_READ|OF_WRITE|OF_EXCL))==OF_WRITE) {
+            File *f = nullsink(sh, a);
+            if (f) {
+                f->refs++;
+                return f;
+            }
+        }
+    }
     if (!r.ok) {
         err = r.kind==PK_DEV ? E_NOTDIR : E_NOENT;
     } else if (r.kind == PK_FD) {
@@ -1524,6 +2658,7 @@ static Fdvar *fdvarsave(Shell *sh, Arena *a, Str var, Fdvar *next)
         Value *c = (Value *)salloc(st, sizeof(Value));
         *c = *top;
         c->str   = d ? Str{} : sclone(st, top->str);
+        if (d) { c->hasnum = 0; c->num = 0; }
         c->arr   = top->arr ? acopy(st, top->arr, 0) : 0;
         c->dyn   = 0;
         c->below = top;
@@ -1556,8 +2691,8 @@ static void fdvarsdefer(Shell *sh, Fdvar *f, Arena scratch)
             for (iz i = 0; i < l.n; i++) {
                 setelem(sh, scratch, v->name, l.idx[i], l.keys[i], l.vals[i], SV_NOREF);
             }
-        } else if (c->str.data) {
-            setvar(sh, scratch, v->name, c->str, SV_NOREF);
+        } else if (c->str.data || c->hasnum) {
+            setvar(sh, scratch, v->name, valstr(&scratch, c), SV_NOREF);
         }
     }
 }
@@ -2065,11 +3200,11 @@ static b32 hashremove(Shell *sh, Str name)
 
 // The path a command name runs: remembered, or found on PATH and then
 // remembered when enter is set.
-static Str commandpath(Shell *sh, Arena *a, Str name, b32 enter)
+static Str commandpath(Shell *sh, Arena *a, Str name, b32 enter, Located *hit = 0)
 {
     HashCmd *h = hashfind(sh, name);
     if (h && sh->shopt[S_CHECKHASH]) {
-        Stat st = pathstat(sh, *a, h->path, 1|W_COMMAND);
+        Stat st = pathstat(sh, *a, h->path, 1|W_COMMAND, hit, a);
         if (!canexec(sh, st)) {
             hashremove(sh, name);
             h = 0;
@@ -2079,7 +3214,7 @@ static Str commandpath(Shell *sh, Arena *a, Str name, b32 enter)
         hashhit(sh, h);
         return h->path;
     }
-    Str path = pathlookup(sh, a, name);
+    Str path = pathlookup(sh, a, name, 0, hit);
     if (path.data && enter) {
         hashenter(sh, name, path, 1);
     }
@@ -2153,7 +3288,7 @@ static Stat dirstat(Shell *sh)
 // through the mount table, answer for the virtual files themselves and
 // decide a file's execute bits (winmode). In msys mode, as Cygwin's
 // stat, "foo" finds "foo.exe".
-static Stat pathstat(Shell *sh, Arena a, Str path, b32 follow)
+static Stat pathstat(Shell *sh, Arena a, Str path, b32 follow, Located *hit, Arena *keep)
 {
     skipmsg(&a, path);  // compstat builds it as it calls
     if (sh->pathmode == PM_POSIX) {
@@ -2178,7 +3313,16 @@ static Stat pathstat(Shell *sh, Arena a, Str path, b32 follow)
                 native = exe;
             }
         }
-        if (!s.err) s.mode = winmode(sh, a, native, s);
+        Stat raw = s;
+        if (!s.err && !(follow & ST_NOEXEC)) s.mode = winmode(sh, a, native, s);
+        // Keep only the winning candidate. A library host can steer
+        // each access independently, so it still gets both lookups.
+        if (!LIBMODE && hit && canexec(sh, s)) {
+            *keep = a;
+            hit->native = native;
+            hit->ext = native.len!=r.native.len ? Str(".exe") : Str{};
+            hit->st = raw;
+        }
         return s;
     }
     case PK_NULL:
@@ -2495,7 +3639,7 @@ static void undotemps(Shell *sh, Str *argv)
 }
 
 static i32 runprogram(Shell *sh, Arena a, Str path, Str *argv, iz argc,
-                      Slice<Str> env)
+                      Slice<Str> env, Located *hit)
 {
     Sched *s = sh->sched;
     Fdtab *t = sh->fds;
@@ -2505,7 +3649,19 @@ static i32 runprogram(Shell *sh, Arena a, Str path, Str *argv, iz argc,
     Bridges br = {};
     if (sh->win32) {
         // What starts, and how: decided here, before descriptors move
-        tg = wintarget(sh, &a, path, argv, argc, env);
+        tg = wintarget(sh, &a, path, argv, argc, env, hit);
+        if (!LIBMODE && !tg.err && tg.applet && !execing) {
+            i32 status = runapplet(sh, a, &tg, env);
+            if (status>=0 && !sh->spawnto) {
+                // As after a program, below
+                undotemps(sh, argv);
+                if (sh->jobs || sh->coprocs) {
+                    polljobs(sh);
+                    cleanupjobs(sh);
+                }
+            }
+            if (status >= 0) return status;
+        }
         if (!tg.err && !tg.self && sh->spawnto && needsbridge(sh, argv, argc)) {
             // A direct pipeline stage's descriptors are not the
             // shell's to bridge: it runs as a stage of shell code
@@ -2680,6 +3836,8 @@ static i32 runprogram(Shell *sh, Arena a, Str path, Str *argv, iz argc,
         sp.env     = tg.env.data;
         sp.nenv    = tg.env.len;
         sp.crtslot = tg.crtslot;
+        sp.detach  = tg.detach;
+        sp.cygwin  = tg.cygwin;
     }
     // Under job control a background job's program joins the job's
     // group (spawngrp), and a foreground program leads a group of its
@@ -3077,14 +4235,16 @@ static PfZone *shellzone(Shell *sh, Arena *a)
 }
 
 static void startlastarg(Shell *, Arena, Str, b32);
+static Slice<Str> envlastarg(Arena *, Slice<Str>, Str);
 
 // Execute an external command, by path or by searching PATH, unless
 // the caller has already found it. A script the shell runs itself has
 // that path as its $0, as bash's execve fallback, unless the caller
 // named it (exec -a).
 static i32 runexternal(Shell *sh, Arena a, Str *argv, iz argc, Slice<Str> env,
-                       Str found = {}, b32 named = 0)
+                       Str found = {}, b32 named = 0, b32 setlast = 1)
 {
+    Located hit = {};
     Spawnto *direct = sh->spawnto;  // for runprogram only
     sh->spawnto = 0;
     Str name = argv[0];
@@ -3100,7 +4260,7 @@ static i32 runexternal(Shell *sh, Arena a, Str *argv, iz argc, Slice<Str> env,
     } else if (slash) {
         path = name;
     } else {
-        path = commandpath(sh, &a, name, 1);
+        path = commandpath(sh, &a, name, 1, &hit);
         Func *handler = path.data ? 0 : findfunc(sh, "command_not_found_handle");
         if constexpr (LIBMODE) {
             if (handler && !sh->inhandler && direct) {
@@ -3143,8 +4303,9 @@ static i32 runexternal(Shell *sh, Arena a, Str *argv, iz argc, Slice<Str> env,
             return 127;
         }
     }
+    if (setlast && !LIBMODE) env = envlastarg(&a, env, path);
     sh->spawnto = direct;
-    i32 st = runprogram(sh, a, path, argv, argc, env);
+    i32 st = runprogram(sh, a, path, argv, argc, env, &hit);
     sh->spawnto = 0;
     if (st >= 0) return st;
     i32 err = -st;
@@ -3204,8 +4365,7 @@ static i32 runexternal(Shell *sh, Arena a, Str *argv, iz argc, Slice<Str> env,
             }
             return err==E_NOENT ? 127 : 126;
         }
-        Shell *saved = alloc<Shell>(&a);  // large: not on the stack
-        *saved = *sh;
+        Shell *saved = alloccopy(&a, sh);  // large: not on the stack
         Fdsave fds = savefds(sh, &a);
         Watermark w = storeenter(sh->store);
         Escape e;
@@ -3671,6 +4831,82 @@ static Str tempvalue(Shell *sh, Arena *a, Assign as)
     return assignedvalue(sh, a, attrs, old, as.value, SV_APPEND);
 }
 
+// NAME="$NAME..." (or $NAME..., ${NAME}...) as NAME+="...", which can
+// fill the unused end of NAME's block in place, where the plain form
+// copies the whole value twice: a loop that builds a string this way is
+// quadratic. The rest of the word may hold only text, double quotes and
+// plain parameters, which assign nothing and so cannot change NAME
+// before it is read, and must not start with a tilde, which would then
+// expand. NAME must be set, without attributes that make += differ
+// from concatenation (-i, -l, -u, -c), and need nothing the general
+// path decides: not readonly, an array, a nameref, dynamic, hooked or a
+// temporary binding. Otherwise, or under xtrace, which shows the whole
+// value, return false for splitassign.
+static b32 selfappend(Shell *sh, Arena *a, Str text, Assign *out)
+{
+    iz eq = 0;  // NAME=, not NAME+= or NAME[sub]=
+    while (eq<text.len && identchar(text[eq])) eq++;
+    if (!eq || eq>=text.len || text[eq]!='=') return 0;
+    Str name  = takehead(text, eq);
+    Str value = cuthead(text, eq+1);
+    b32 dq    = value.len && value[0]=='"';
+    iz  i     = dq;
+    if (i+1>=value.len || value[i]!='$') return 0;
+    i++;
+    b32 brace = value[i]=='{';
+    i += brace;
+    if (cuthead(value, i).len<name.len || span(value.data+i, value.data+i+name.len)!=name) {
+        return 0;
+    }
+    i += name.len;
+    if (brace) {
+        if (i>=value.len || value[i]!='}') return 0;
+        i++;
+    } else if (i<value.len && identchar(value[i])) {
+        return 0;
+    }
+
+    Str rest = cuthead(value, i);
+    b32 q    = dq;
+    if (!q && rest.len && rest[0]=='~') return 0;
+    for (iz j = 0; j < rest.len; j++) {
+        u8 c = rest[j];
+        if (c=='"') {
+            q = !q;
+        } else if (c=='\\' || c=='\'' || c=='`') {
+            return 0;
+        } else if (c=='$') {
+            u8 d = j+1<rest.len ? rest[j+1] : 0;
+            if (identstart(d)) {
+                for (j++; j+1<rest.len && identchar(rest[j+1]); j++) {}
+            } else if (d=='{') {
+                iz k = j + 2;
+                if (k>=rest.len || !identstart(rest[k])) return 0;
+                while (k<rest.len && identchar(rest[k])) k++;
+                if (k>=rest.len || rest[k]!='}') return 0;
+                j = k;
+            } else if (digit(d) || d=='?' || d=='#' || d=='$' || d=='!' || d=='-') {
+                j++;
+            } else {
+                return 0;
+            }
+        }
+    }
+    if (q) return 0;
+
+    Value *v = rawlookup(sh, name);
+    u32 deny = V_READONLY|V_INTEGER|V_LOWER|V_UPPER|V_CAPITAL|V_NAMEREF|
+               V_ARRAY|V_ASSOC|V_TEMP|V_NOASSIGN|V_EMPTYREF;
+    if (!valisset(v) || v->dyn || v->arr || (v->attrs & deny) || hasvarhook(name)) {
+        return 0;
+    }
+    if (dq) rest = concat(a, Str("\""), rest);
+    out->name   = name;
+    out->value  = expandstring(sh, a, rest, XC_ASSIGN);
+    out->append = 1;
+    return 1;
+}
+
 // Perform the assignments of a command with no command word, each
 // traced just before it happens. Returns false if one failed.
 static b32 doassignments(Shell *sh, Arena *a, Word *w, iz n)
@@ -3699,7 +4935,10 @@ static b32 doassignments(Shell *sh, Arena *a, Word *w, iz n)
             }
             continue;
         }
-        Assign as = splitassign(sh, a, w->text);
+        Assign as = {};
+        if (sh->opt[O_XTRACE] || !selfappend(sh, a, w->text, &as)) {
+            as = splitassign(sh, a, w->text);
+        }
         if (sh->opt[O_XTRACE]) {
             traceassign(sh, *a, as.name, as.append, as.value);
         }
@@ -3892,6 +5131,8 @@ static void bindlastarg(Shell *sh, Arena scratch, Str last, Str who = {})
         }
         Str old = v->str;
         v->str    = {};
+        v->hasnum = 0;
+        v->num    = 0;
         v->dyn    = DYN_UNDERSCORE;
         if (v->attrs & V_EXPORT) sh->exportgen++;  // bound while exported
         v->attrs &= ~V_EXPORT;
@@ -3910,8 +5151,10 @@ static void startlastarg(Shell *sh, Arena scratch, Str value, b32 exported)
     Value *v   = var->top ? ownvalue(sh, &var->top) : setattrs(sh, "_", 0, 0);
     if (v->str.data && (byte *)v->str.data>=st->mark) sfreestr(st, v->str);
     if (v->arr) afree(st, v->arr);
-    v->str   = {};
-    v->arr   = 0;
+    v->str    = {};
+    v->hasnum = 0;
+    v->num    = 0;
+    v->arr    = 0;
     v->attrs = exported ? (u32)V_EXPORT : 0;
     v->dyn   = DYN_UNDERSCORE;
     sh->exportgen++;
@@ -3932,7 +5175,7 @@ static void runsimple(Shell *sh, Node *n, Arena scratch)
     // commands with assignments, and keeps the frame small (runsimple1's,
     // inlined here, is on every level of shell function recursion).
     Temps *tb = 0;
-    if (n->words && (isassignword(n->words) || sh->opt[O_KEYWORD])) {
+    if (n->words && n->plain!=PLAIN_ASSIGN && (isassignword(n->words) || sh->opt[O_KEYWORD])) {
         tb = alloc<Temps>(&scratch);
         escenter(sh, &tb->e);
         if (jmpset(tb->e.jmp)) {
@@ -3956,16 +5199,21 @@ static void runsimple(Shell *sh, Node *n, Arena scratch)
 
 // Does a command word name a builtin whose name[sub] arguments are
 // array references, bash's arrayvar_builtins?
-static b32 arrayvarbuiltin(Shell *sh, Str name)
+static b32 arrayvarname(Str name)
 {
     static Str names[] = {
         "declare", "let", "local", "printf", "read", "test", "[",
         "typeset", "unset", "wait",
     };
     for (iz i = 0; i < countof(names); i++) {
-        if (name == names[i]) return !!usablebuiltin(sh, tablebuiltin(name));
+        if (name == names[i]) return 1;
     }
     return 0;
+}
+
+static b32 arrayvarbuiltin(Shell *sh, Str name)
+{
+    return arrayvarname(name) && usablebuiltin(sh, tablebuiltin(name));
 }
 
 // Does bash bind a builtin's $_ through its temporary bindings, as a
@@ -3990,9 +5238,8 @@ static b32 bindintemps(Shell *sh, Slice<Str> argv)
 
 // As bash, a program finds its own path in $_, run directly or by
 // command (not by exec).
-static Slice<Str> envlastarg(Shell *sh, Arena *a, Slice<Str> env, Str name)
+static Slice<Str> envlastarg(Arena *a, Slice<Str> env, Str path)
 {
-    Str path = find(name, "/")>=0 ? name : pathlookup(sh, a, name);
     if (path.len) {
         Str entry = concat(a, "_=", path);
         for (iz k = 0; k < env.len; k++) {
@@ -4214,6 +5461,79 @@ static i32 keeptemp(Builtin *bi, Func *fn)
     return 2;
 }
 
+// What the parser can tell of a simple command for every time it runs
+// (Node.plain): it has no assignments or redirections, its name is
+// literal, and its arguments expand as any words do. 0 if not, else 1,
+// or 2 and up for the entry in builtins that has the name. Or it is
+// assignments alone.
+static void plaincmd(Node *n)
+{
+    Word *w = n->words;
+    if (w && isassignword(w)) {
+        for (; w && isassignword(w); w = w->next) {}
+        n->plain = w ? 0 : (i32)PLAIN_ASSIGN;
+        return;
+    } else if (!w) {
+        return;
+    }
+    Str   name = w->text;
+    if (n->redirs || !name.len || name[0]=='%' ||
+            (name!="[" && !literalword(name))) {
+        return;
+    }
+    if (name=="command" || name=="builtin" || name=="exec") return;
+    Builtin *b = tablebuiltin(name);
+    i32 nwords = 1;
+    b32 sub    = 0;  // an argument that may be an array reference
+    for (Word *r = w->next; r; r = r->next) {
+        nwords++;
+        sub |= find(r->text, "[") >= 0;
+        if (r->flags & W_COMPASSIGN) return;
+    }
+    if (b && sub && !(b->flags & B_DECL) && arrayvarname(name)) return;
+    n->nwords = nwords;
+    n->plain  = b ? (i32)builtinindex(b) + 2 : 1;
+}
+
+// simpleprep for a plain command with nothing special going on
+static b32 plainprep(Shell *sh, Node *n, Arena *a, Str *last, Str *who, Simple *c, b32 armed)
+{
+    Undo      *mark = sh->undo;
+    Slice<Str> argv = {allocraw<Str>(a, n->nwords), 1, n->nwords};
+    argv[0] = n->words->text;
+    Builtin *entry = n->plain>1 ? builtinat(n->plain-2) : 0;
+    Word    *args  = n->words->next;
+    if (entry && (entry->flags & (B_DECL|B_ASSIGN)) && usablebuiltin(sh, entry)) {
+        for (; args; args = args->next) {
+            Word one = *args;
+            one.next = 0;
+            i32 how = one.flags & W_ASSIGNMENT ? XW_NOSPLIT|XW_NOGLOB|XW_ASSIGN : 0;
+            argv = expandwords(sh, a, &one, how, argv);
+        }
+    } else if (args) {
+        argv = expandwords(sh, a, args, 0, argv);
+    }
+    *last = argv[argv.len-1];
+    *who  = argv[0];
+    c->argv     = argv;
+    c->compargs = {};
+    c->as       = 0;
+    c->nassign  = 0;
+    c->mark     = mark;
+    c->fn       = sh->funcs ? findfunc(sh, argv[0]) : 0;
+    c->bi       = usablebuiltin(sh, entry);
+    c->direct   = 0;
+    c->lastbg   = sh->lastbg;
+    c->forked   = 0;
+    c->stage    = 0;
+    c->special  = c->bi && (c->bi->flags & B_SPECIAL);
+    c->execonly = 0;
+    c->armed    = armed;
+    sh->exitwarned = (sh->exitwarned & 1) << 1;
+    sh->nullchild  = 0;
+    return 1;
+}
+
 // All that runsimple1 does before it runs a command, apart from its
 // frame: every level of shell function recursion passes through that.
 // It allocates in runsimple1's arena. False when nothing is left to run
@@ -4245,11 +5565,17 @@ static b32 simpleprep(Shell *sh, Node *n, Arena *a, Str *last, Str *who, Temps *
     sh->errline = n->line;
     sh->current = n;
     if (!sh->intrap) sh->cmdnode = n;  // in trap actions, what ran them
-    if (sh->traps && !debugdone) {
+    if (trapset(sh, TRAP_DEBUG) && !debugdone) {
         b32 skip = rundebugtrap(sh, *a);
         sh->line    = fnline(sh, n->line);
         sh->current = n;
         if (skip) return 0;
+    }
+
+    if (!LIBMODE && n->plain>0 && !n->redirs && !direct && !forked && !stage && !async &&
+            !asyncnull && !sh->opt[O_KEYWORD] && !sh->opt[O_XTRACE] &&
+            !sh->opt[O_POSIX]) {
+        return plainprep(sh, n, a, last, who, c, armed);
     }
 
     // Leading assignments, then the rest
@@ -4312,16 +5638,21 @@ static b32 simpleprep(Shell *sh, Node *n, Arena *a, Str *last, Str *who, Temps *
         // POSIX mode.
         Word *cw = rest;
         while (cw && cw->text=="command" && sh->opt[O_POSIX]) cw = cw->next;
-        Builtin *b = !cw ? 0 : named && cw->text==first[0] ? usablebuiltin(sh, entry)
-                   : usablebuiltin(sh, tablebuiltin(cw->text));
+        b32 same = cw && named && cw->text==first[0];
+        Builtin *b = !cw ? 0 : usablebuiltin(sh, same ? entry : tablebuiltin(cw->text));
         Word *dw = cw;  // the declaration builtin's word
         decl = b && (b->flags & B_DECL);
         b32 asgn = b && (b->flags & (B_DECL|B_ASSIGN));
         while (cw && cw->text=="command") cw = cw->next;
-        b32 refs  = cw && arrayvarbuiltin(sh, cw->text);
+        // Without a "command" to pass over, b is already cw's builtin
+        b32 refs  = cw==dw ? b && arrayvarname(cw->text)
+                  : cw && arrayvarbuiltin(sh, cw->text);
         b32 unset = refs && cw->text=="unset";
         argv = first;
-        for (Word *w = rest->next; w; w = w->next) {
+        if (!asgn && !refs && rest->next) {
+            argv = expandwords(sh, a, rest->next, 0, argv);
+        }
+        for (Word *w = asgn||refs ? rest->next : 0; w; w = w->next) {
             Word one2 = *w;
             one2.next = 0;
             Slice<Str> more;
@@ -4402,14 +5733,16 @@ static b32 simpleprep(Shell *sh, Node *n, Arena *a, Str *last, Str *who, Temps *
     Func    *fn = 0;
     Builtin *bi = named ? usablebuiltin(sh, entry) : findbuiltin(sh, name);
     b32 special = bi && (bi->flags & B_SPECIAL);
+    b32 looked  = 0;
     if (!(special && sh->opt[O_POSIX])) {
         // as bash, a name with a slash too, outside POSIX mode
-        if (!sh->opt[O_POSIX] || !haspath(sh, name)) fn = findfunc(sh, name);
+        looked = !sh->opt[O_POSIX] || !haspath(sh, name);
+        if (looked) fn = findfunc(sh, name);
     }
     b32 persist = special && sh->opt[O_POSIX];
     // A binding runs its variable's hook (a setlocale warning) as it is
     // made only for a builtin or function, as bash's assign_in_env
-    b32 hooks = nassign && (bi || fn || findfunc(sh, name));
+    b32 hooks = nassign && (bi || fn || (!looked && findfunc(sh, name)));
 
     Assign *as = alloc<Assign>(a, nassign);
     nassign = bindtemps(sh, a, assigns, nassign, as, tb, hooks, persist,
@@ -4469,7 +5802,7 @@ static b32 simpleprep(Shell *sh, Node *n, Arena *a, Str *last, Str *who, Temps *
     b32 commit   = execonly && !sh->subshell;
     i64 lastbg   = sh->lastbg;
     Str savedname = sh->bltname;
-    if (n->redirs && findbuiltin(sh, name)) sh->bltname = name;  // for messages
+    if (n->redirs && bi) sh->bltname = name;  // for messages
     b32 keep       = (execonly && !commit) || n==sh->keepredirs;
     b32 child      = n->redirs && !jobspec && forksfirst(sh, argv, ex);
     b32 hide = tb && tb->n && n->redirs && !jobspec;
@@ -4535,7 +5868,8 @@ static void runprogram1(Shell *sh, Node *n, Simple *c, Temps *tb, Arena scratch)
     Assign    *as      = c->as;
     iz         nassign = c->nassign;
     Spawnto   *direct  = c->direct;
-    Slice<Str> env = makeenv(sh, a);
+    Slice<Str> env  = makeenv(sh, a);
+    iz         base = env.len;  // sorted by exportless
     for (iz i = 0; i < nassign; i++) {
         Str tname = tempname(sh, as[i].name);  // what a nameref names
         Value *cur = rawlookup(sh, tname);
@@ -4543,9 +5877,18 @@ static void runprogram1(Shell *sh, Node *n, Simple *c, Temps *tb, Arena scratch)
         if (tempignored(cur)) continue;
         Str entry = concat3(a, tname, "=", as[i].bound);
         b32 replaced = 0;
-        for (iz k = 0; k < env.len; k++) {
-            Cut kv = cut(env[k], '=');
-            if (kv.head == tname) {
+        iz lo = 0, hi = base;
+        while (lo < hi) {
+            iz mid = lo + (hi - lo) / 2;
+            if (exportless(&env[mid], &entry)) lo = mid + 1;
+            else                               hi = mid;
+        }
+        for (iz k = lo; k < base && !exportless(&entry, &env[k]); k++) {
+            env[k]   = entry;
+            replaced = 1;
+        }
+        for (iz k = base; !replaced && k < env.len; k++) {
+            if (cut(env[k], '=').head == tname) {
                 env[k]   = entry;
                 replaced = 1;
             }
@@ -4557,7 +5900,9 @@ static void runprogram1(Shell *sh, Node *n, Simple *c, Temps *tb, Arena scratch)
     // command_not_found_handle sees them all
     Str *names   = tb ? tb->names : 0;
     iz   npushed = tb ? tb->n : 0;
-    env = envlastarg(sh, a, env, name);
+    if constexpr (LIBMODE) {
+        env = envlastarg(a, env, find(name, "/")>=0 ? name : pathlookup(sh, a, name));
+    }
     sh->childsig = 0;
     sh->spawnto = direct;
     sh->attail  = n==sh->tailnode && sh->taillevel==sh->subshell+1;
@@ -4673,13 +6018,73 @@ static void runsimple1(Shell *sh, Node *n, Arena scratch, Str *last, Str *who, T
 
 // Compound commands
 
+// Compiled programs live with the scheduler, outside rollback and child
+// images. If a program outgrows its slot, retry with normal scratch.
+static b32 compilematch(Shell *sh, MatchCache *c, Str text, i32 flags, b32 wide,
+                        b32 regex, Stackguard *guard, b32 (*stop)(void *))
+{
+    iz size = regex ? 65536 : 16384;
+    Arena *pool = &sh->sched->a;
+    if (!c->space) {
+        byte *limit = pool->mem ? pool->mem->limit : pool->end;
+        if (limit-pool->beg < 8*size) return 0;
+        c->space = (byte *)allocbytes(pool, size);
+    }
+    c->key = {};
+    c->re = 0;
+    JmpBuf jb;
+    if (jmpset(jb)) return 0;
+    Mem mem = {0, c->space+size, c->space+size, &jb};
+    Arena a = {c->space, mem.limit, &mem};
+    Str key = clone(&a, text);
+    if (regex) {
+        c->re = rxcompile(key, flags, &a, stop, sh, guard).re;
+        if (!c->re) return 0;
+    } else {
+        c->pat = {};
+        c->seq = patcompile(&c->pat, key, flags, wide, &a);
+    }
+    c->flags = flags;
+    c->key = key;
+    return 1;
+}
+
+static b32 condmatch(Shell *sh, Str pat, Str word, i32 flags, Arena a)
+{
+    if (!(flags & PM_NOCASE)) {
+        if (literalpat(pat, flags)) return pat==word;
+        if (pat.len && (!(flags & PM_UTF8) || allascii(pat))) {
+            // An ASCII text is found in valid UTF-8 only at a character
+            Arena    t = a;
+            StarText p = startext(pat, flags, &t);
+            if (p.ok && p.lead && p.trail) return find(word, p.text) >= 0;
+            if (p.ok && p.lead)            return endswith(word, p.text);
+            if (p.ok && p.trail)           return startswith(word, p.text);
+            if (p.ok)                      return p.text == word;
+        }
+    }
+    if (pat.len>256) return patmatch(pat, word, flags, a);
+    b32 wide = (flags&PM_UTF8) && !(allascii(pat) && allascii(word)) && glibcvalid(pat) && glibcvalid(word);
+    Sched *s = sh->sched;
+    for (iz i = 0; i<countof(s->patterns); i++) {
+        MatchCache *c = s->patterns+i;
+        if (c->key.data && c->flags==flags && c->pat.wide==wide && c->key==pat) {
+            return runpat(c->seq, &c->pat, word, flags, wide, a);
+        }
+    }
+    MatchCache *c = s->patterns+s->nextpat;
+    s->nextpat = (s->nextpat+1)%countof(s->patterns);
+    if (!compilematch(sh, c, pat, flags, wide, 0, 0, 0)) return patmatch(pat, word, flags, a);
+    return runpat(c->seq, &c->pat, word, flags, wide, a);
+}
+
 static b32 casematch(Shell *sh, Arena *a, Str word, Word *patterns)
 {
     i32 pf = patflags(sh);
     if (sh->shopt[S_NOCASEMATCH]) pf |= PM_NOCASE;
     for (Word *p = patterns; p; p = p->next) {
         Str pat = expandpattern(sh, a, p->text, wordctx(sh, p));
-        if (patmatch(pat, word, pf, *a)) return 1;
+        if (condmatch(sh, pat, word, pf, *a)) return 1;
     }
     return 0;
 }
@@ -4731,7 +6136,7 @@ static b32 envaccess(void *ctx, Str path, i32 mode)
         if (r >= 0) return r;
         asked = ST_OWN;  // the library asked its hook already
     }
-    Stat s = envstat(ctx, path, 1|asked);
+    Stat s = envstat(ctx, path, 1|asked|((mode&1) ? 0 : ST_NOEXEC));
     if (s.err) return 0;
     if (!mode) return 1;
     i32 bits = s.uid==sh->euid ? s.mode>>6 : s.gid==sh->egid ? s.mode>>3 : s.mode;
@@ -4882,7 +6287,14 @@ static i32 condregex(Shell *sh, Arena a, Str s, Str re)
     if (sh->shopt[S_NOCASEMATCH]) flags |= REX_ICASE;
     if (sh->utf8) flags |= REX_UTF8;
     Stackguard g = shellguard(sh);
-    RxComp rc = rxcompile(re, flags, &a, rxsigstop, sh, &g);
+    MatchCache *c = &sh->sched->regex;
+    RxComp rc = {};
+    if ((c->re && c->flags==flags && c->key==re) ||
+        (re.len<=512 && compilematch(sh, c, re, flags, 0, 1, &g, rxsigstop))) {
+        rc.re = c->re;
+    } else {
+        rc = rxcompile(re, flags, &a, rxsigstop, sh, &g);
+    }
     if (!rc.re && rc.err<0) {
         sigfatal(sh);  // stopped by a signal that ends this level
         return 2;
@@ -4997,7 +6409,7 @@ static i32 condevalprimary(Shell *sh, Arena *a, Cond *c)
             tracecond(sh, *a, c->invert, op, lhs, &pat);
             i32 pf  = patflags(sh) | PM_EXTGLOB;  // always, as in bash
             if (sh->shopt[S_NOCASEMATCH]) pf |= PM_NOCASE;
-            b32 m = patmatch(pat, lhs, pf, *a);
+            b32 m = condmatch(sh, pat, lhs, pf, *a);
             r = (op=="!=") == m;
         } else if (op == "=~") {
             Str rhs = expandregex(sh, a, c->right->op->text, wordctx(sh, c->right->op));
@@ -5475,7 +6887,7 @@ static void execarithfor(Shell *sh, Node *n, Arena scratch)
     Word *step = test ? test->next : 0;
     // As with (( )), an arithmetic error fails the loop with status 1.
     // DEBUG runs before each of the three expressions, as in bash.
-    if (sh->traps) debugarithfor(sh, init, line, scratch);
+    if (sh->trapacts) debugarithfor(sh, init, line, scratch);
     if (!arithpart(sh, scratch, init)) {
         sh->status = 1;
         return;
@@ -5487,7 +6899,7 @@ static void execarithfor(Shell *sh, Node *n, Arena scratch)
         if (loopsafepoint(sh, it)) break;
         Arith r = {};
         sh->line = n->line;  // as bash, after the body's commands
-        if (sh->traps) debugarithfor(sh, test, n->line, it);
+        if (sh->trapacts) debugarithfor(sh, test, n->line, it);
         if (!arithpart(sh, it, test, &r)) status = 1;
         if (!r.ok || !r.value) break;
         execute(sh, n->b, it);
@@ -5495,7 +6907,7 @@ static void execarithfor(Shell *sh, Node *n, Arena scratch)
         if (sh->flow && loopflow(sh)) break;
         if (sh->exiting) break;
         sh->line = n->line;
-        if (sh->traps) debugarithfor(sh, step, n->line, it);
+        if (sh->trapacts) debugarithfor(sh, step, n->line, it);
         if (!arithpart(sh, it, step)) {
             status = 1;
             break;
@@ -5529,7 +6941,7 @@ static void execcase(Shell *sh, Node *n, Arena scratch)
 {
     sh->line    = n->line;
     sh->ctlline = n->line;
-    if (sh->traps && debugheader(sh, concat3(&scratch, "case ", n->words->text, " in "), n->line)) {
+    if (trapset(sh, TRAP_DEBUG) && debugheader(sh, concat3(&scratch, "case ", n->words->text, " in "), n->line)) {
         return;
     }
     if (sh->opt[O_XTRACE]) {
@@ -6337,9 +7749,147 @@ static i32 runsource(Shell *sh, Str src, Str iname, Arena scratch, b32 reader, i
     return status;
 }
 
+static b32 compilecomsub(Shell *sh, ParseCache *c, Str src, u32 flags, i32 line)
+{
+    iz size = 16384;
+    Arena *pool = &sh->sched->a;
+    if (!c->space) {
+        byte *limit = pool->mem ? pool->mem->limit : pool->end;
+        if (limit - pool->beg < 8*size) return 0;
+        c->space = (byte *)allocbytes(pool, size);
+        c->size  = size;
+    } else {
+        keepcmdtext(sh, c->space, c->space + c->size);
+    }
+    c->key = {};
+    c->cmd = 0;
+    JmpBuf jb;
+    if (jmpset(jb)) {
+        c->key = {};
+        c->cmd = 0;
+        return 0;
+    }
+    Mem   mem  = {0, c->space + size, c->space + size, &jb};
+    Arena a    = {c->space, mem.limit, &mem};
+    Str   key  = clone(&a, src);
+    Str   text = dropcr(&a, key, crmode(sh));
+    Lexer *L   = newlexer(&a, text);
+    L->dstart        = sh->dstart;
+    L->newunit       = 1;
+    L->lineno        = line - 1;
+    L->aliases       = &sh->aliases;
+    parselimit(sh, L);
+    L->expandaliases = L->aliasopt = sh->shopt[S_EXPAND_ALIASES] && !sh->opt[O_POSIX];
+    L->extglob       = L->extglobopt = sh->shopt[S_EXTGLOB];
+    L->posix         = sh->opt[O_POSIX];
+    L->extquote      = sh->shopt[S_EXTQUOTE];
+    L->utf8          = sh->utf8;
+    L->subshell      = sh->subshell;
+    Parsed r = parseunit(L);
+    if (r.status != PARSE_OK || !r.cmd || L->msgs || L->overflow ||
+            (L->current!=T_EOF && L->current!='\n') || L->srcpos < L->src.len) {
+        return 0;  // the newline is the one its last line is given
+    }
+    i32 endline   = L->lineno;
+    i32 redirline = L->redirline;
+    u32 pst       = L->pst;
+    Parsed r2 = parseunit(L);
+    if (r2.status != PARSE_EOF || L->msgs || L->overflow) {
+        return 0;
+    }
+    c->flags     = flags;
+    c->line      = line;
+    c->endline   = endline;
+    c->redirline = redirline;
+    c->pst       = pst;
+    c->cmd       = r.cmd;
+    c->key       = key;
+    return 1;
+}
+
 static i32 runsource1(Shell *sh, Str src, Str iname, Arena scratch, b32 reader, i32 line,
                       b32 (*fill)(void *, Lexer *), void *fillctx, b32 comsub, b32 hist)
 {
+    if (comsub==2 && !reader && !fill && !hist &&
+            !sh->opt[O_VERBOSE] && !sh->opt[O_NOEXEC] &&
+            !sh->prettyprint && !sh->dumpstrings &&
+            !sh->staleredir && src.len > 0 && src.len <= 256) {
+        b32 expalias = sh->shopt[S_EXPAND_ALIASES] && !sh->opt[O_POSIX];
+        b32 pstcomp  = sh->lexer && (sh->lexer->pst & PST_COMPASSIGN);
+        if ((!expalias || !sh->aliases) && !pstcomp) {
+            u32 flags = (sh->shopt[S_EXTGLOB] ? 1u : 0u) |
+                        (sh->opt[O_POSIX] ? 2u : 0u) |
+                        (sh->shopt[S_EXTQUOTE] ? 4u : 0u) |
+                        (sh->utf8 ? 8u : 0u) |
+                        ((u32)crmode(sh) << 4);
+            Sched *s = sh->sched;
+            ParseCache *hit = 0;
+            for (iz i = 0; i < countof(s->comsub); i++) {
+                ParseCache *c = s->comsub + i;
+                if (c->key.data && c->flags == flags && c->line == line && c->key == src) {
+                    hit = c;
+                    break;
+                }
+            }
+            if (!hit) {
+                for (iz k = 0; k < countof(s->comsub); k++) {
+                    iz idx = (s->nextcomsub + k) % countof(s->comsub);
+                    ParseCache *c = s->comsub + idx;
+                    if (c->active > 0 && c->active <= sh->capdepth) continue;
+                    s->nextcomsub = (idx + 1) % countof(s->comsub);
+                    if (compilecomsub(sh, c, src, flags, line)) hit = c;
+                    break;
+                }
+            }
+            if (hit) {
+                Lexer *outer     = sh->lexer;
+                Str    oname     = sh->iname;
+                // What runs must find a parse of its own, as when the text
+                // is parsed (errexittrap)
+                Lexer *own = newlexer(&scratch, {});
+                own->up       = outer!=sh->lexfloor ? outer : 0;
+                own->undo     = sh->undo;
+                own->subshell = sh->subshell;
+                own->posix    = sh->opt[O_POSIX];
+                own->extglob  = sh->shopt[S_EXTGLOB];
+                own->extquote = sh->shopt[S_EXTQUOTE];
+                own->utf8     = sh->utf8;
+                own->dstart   = sh->dstart;
+                sh->lexer     = own;
+                i32    oneshot   = sh->oneshot;
+                sh->oneshot      = 0;
+                i32    entryline = sh->line;
+                if (!sh->penest++) sh->peline = entryline;
+                sh->pezero       = 0;
+                sh->iname        = iname;
+                sh->lexeof       = 1;
+                sh->line         = hit->endline;
+                sh->ctlline      = hit->endline;
+                if (sh->jobs && !outer) notifyjobs(sh, scratch);
+                if (outer) reapended(sh);
+                if (oneshot && !fgjobctl(sh)) {
+                    sh->inplace.node  = inplacecmd(hit->cmd, oneshot == 3);
+                    sh->inplace.level = sh->subshell + 1;
+                    sh->inplace.traps = 1;
+                    sh->inplace.funcs = oneshot > 1;
+                }
+                i32 prevactive = hit->active;
+                hit->active    = sh->capdepth ? sh->capdepth : 1;
+                runcommand(sh, hit->cmd, scratch, 0);
+                hit->active    = prevactive;
+                keepcmdtext(sh, hit->space, hit->space + hit->size);
+                if (outer && outer->subshell == sh->subshell) {
+                    outer->redirline = hit->redirline;
+                    outer->pst = (outer->pst & ~PST_COMPASSIGN) | (hit->pst & PST_COMPASSIGN);
+                }
+                sh->lexer = outer;
+                sh->iname = oname;
+                sh->penest--;
+                sh->line  = entryline;
+                return sh->status;
+            }
+        }
+    }
     byte *beg = scratch.beg;
     byte *end = scratch.mem ? scratch.mem->limit : scratch.end;
     byte *floor = scratch.mem ? scratch.mem->commit : scratch.end;

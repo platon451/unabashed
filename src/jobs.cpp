@@ -24,7 +24,7 @@
 
 // Live background vprocs (the fallback) before & waits. Every
 // background level of a library's run is one.
-enum { MAXBG = !LIBMODE ? 4 : sizeof(void *)==8 ? 64 : 16 };
+enum { MAXBG = LIBMODE ? 64 : 4 };
 
 static b32 ownjob(Shell *sh, Job *j)
 {

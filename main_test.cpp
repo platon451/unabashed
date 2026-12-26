@@ -245,7 +245,13 @@ static b32 expectint(Test *t, Str name, i64 got, i64 want)
 // Each shell's stack budget (OsInfo.stack) otherwise: room for bash's
 // recursion limits in arithmetic, whose subscripts expand at every
 // level (t/exec/981), within the main thread's stack and a vproc's.
+// On Windows clang's frames need twice as much there: expandbraced's
+// alone is 3.8 KiB (t/exec/1059).
+#if __clang__ && _WIN32
+enum : iz { VOSSTACK = (iz)1<<23 };
+#else
 enum : iz { VOSSTACK = (iz)1<<22 };
+#endif
 
 // Each shell's arena reservations (OsInfo.reserve): twice its stack
 // budget, as a level of function recursion keeps more in its arena
@@ -637,8 +643,9 @@ static i32 calldepth(Os *os, iz stack)
 // each feature that saved a little more state in them, to 1.6 KiB with
 // clang at -O2 and -Og alike. At -Og a level now takes 688 bytes
 // with clang (arm64), 1024 with GCC (arm64) and 1310 with GCC on x86-64
-// Windows, whose ABI saves ten xmm registers in a frame: GCC's limit
-// leaves it that room, still below the 1.6 KiB of before.
+// Windows, whose ABI saves ten xmm registers in a frame: GCC's limit,
+// and clang's there, leave it that room, still below the 1.6 KiB of
+// before.
 static void test_callstack(Test *t)
 {
     Os *os = t->os;
@@ -647,7 +654,7 @@ static void test_callstack(Test *t)
     i32 lo = calldepth(os, small);
     i32 hi = calldepth(os, large);
     iz per = hi>lo ? (large - small)/(hi - lo) : large;
-    #if __clang__
+    #if __clang__ && !_WIN32
     iz limit = 1024;
     #else
     iz limit = 1536;
@@ -1698,7 +1705,7 @@ static b32 test_edit(Test *t, char *path)
 // tests") but on the vos's Windows tree laid out like its scratch
 // install: WORKDIR is C:/work, the install root C:/msys (@ROOT@) holds
 // only usr/bin/bash.exe (the shell) and etc/fstab, Git's programs are
-// in C:/git (@GIT@), w64devkit in C:/w64 (@W64@), argv and argv32 in
+// in C:/git (@GIT@), w64devkit in C:/w64 (@W64@), argv in
 // C:/work/bin, and the test in C:/work/NAME. Outputs are normalized as
 // the runner normalizes them, then compared with Git Bash's recording.
 
@@ -1827,7 +1834,6 @@ static void vdetachname(Vos *v, Str path)
 // Run a t/msys script on the vos as test.sh in C:/work/NAME.
 static Result runmsys(Test *t, Str name, Str script)
 {
-    enum { X64 = 0x8664, I386 = 0x14c };
     Os *os = t->os;
     startrun(os, 1, {});
     Vos   *v = &os->vos;
@@ -1839,7 +1845,7 @@ static Result runmsys(Test *t, Str name, Str script)
         if (v->fakes[i].win || fake=="recho" || fake=="zecho" || fake=="printenv" || fake=="xcase") {
             continue;
         }
-        vinstallpe(v, "C:/git/usr/bin", concat(a, fake, ".exe"), i, X64, "msys-2.0.dll", 0);
+        vinstallpe(v, "C:/git/usr/bin", concat(a, fake, ".exe"), i, "msys-2.0.dll", 0);
     }
     vputfile(v, "C:/git/etc", "fstab",
         "none / cygdrive binary,posix=0,noacl,user 0 0\n"
@@ -1862,17 +1868,15 @@ static Result runmsys(Test *t, Str name, Str script)
         "none /tmp usertemp binary,posix=0,noacl 0 0\n";
     vwritenode(v, fstab, 0, tab.data, tab.len);
 
-    // argv and argv32 in WORKDIR/bin, not w64devkit's
+    // argv in WORKDIR/bin, not w64devkit's
     vdetachname(v, "/C:/w64/bin/argv.exe");
-    vdetachname(v, "/C:/w64/bin/argv32.exe");
     i32 argv = -1;
     for (i32 i = 0; i < v->nfakes; i++) argv = v->fakes[i].name=="argv" ? i : argv;
-    vinstallpe(v, "C:/work/bin", "argv.exe", argv, X64, "msvcrt.dll", 0);
-    vinstallpe(v, "C:/work/bin", "argv32.exe", argv, I386, "msvcrt.dll", 0);
+    vinstallpe(v, "C:/work/bin", "argv.exe", argv, "msvcrt.dll", 0);
 
     // As on the recording machine: C:\WINDOWS, and w64devkit's cc
     vwalk(v, "/C:/Windows", 0).node->name = "WINDOWS";
-    vinstallpe(v, "C:/w64/bin", "cc.exe", argv, X64, "msvcrt.dll", 0);
+    vinstallpe(v, "C:/w64/bin", "cc.exe", argv, "msvcrt.dll", 0);
 
     Str dir = concat(a, "C:/work/", name);
     vmkdirs(v, concat(a, dir, "/home"));
@@ -2158,7 +2162,6 @@ static void test_vwin(Test *t)
     // PE images, as pesniff classifies them
     struct { Str path; i32 machine, width, crt, posix; b32 ours; } pes[] = {
         {"C:/w64/bin/argv.exe",         0x8664, 8, CRT_MSVCRT, 0,          0},
-        {"C:/w64/bin/argv32.exe",       0x14c,  4, CRT_MSVCRT, 0,          0},
         {"C:/w64/bin/busybox.exe",      0x8664, 8, CRT_MSVCRT, 0,          0},
         {"C:/w64/bin/ls.exe",           0x8664, 8, CRT_NONE,   0,          0},
         {"C:/w64/bin/sh.exe",           0x8664, 8, CRT_NONE,   0,          1},
@@ -2231,13 +2234,13 @@ static void test_vwin(Test *t)
            "argv[3] = <e\\\\f>\nargv[4] = <>\n");
 
     s = {};
-    s.path = "C:/w64/bin/argv32.exe";
-    Str args[] = {"argv32", "a b", ""};
+    s.path = "C:/w64/bin/argv.exe";
+    Str args[] = {"argv", "a b", ""};
     s.argv = args;
     s.argc = countof(args);
     expect(t, "vwin argv without cmdline", runspawn(os, a, &s, &status),
-           "cmdline = <argv32 \"a b\" \"\">\n"
-           "argv[0] = <argv32>\nargv[1] = <a b>\nargv[2] = <>\n");
+           "cmdline = <argv \"a b\" \"\">\n"
+           "argv[0] = <argv>\nargv[1] = <a b>\nargv[2] = <>\n");
 
     putvfile(os, a, "C:/work/a.txt", "");
     putvfile(os, a, "C:/work/b.txt", "");
@@ -2436,9 +2439,10 @@ int main(int argc, char **argv)
     static Os os = {};
     byte base = 0;
     stackbase = &base;
-    os.heapcap         = (iz)1<<31;  // half for the shells: room for background
+    os.heapcap         = VOSSTACK<<9;  // half for the shells: room for background
                                      // vprocs, and the images of jobs not yet
-                                     // started (read2.sub has some 50 at once)
+                                     // started (read2.sub has some 50 at once),
+                                     // each VOSRESERVE or so
     os.heap            = (byte *)malloc((uz)os.heapcap);
     #if __APPLE__
     // An image's words are audited for addresses outside it in the heap

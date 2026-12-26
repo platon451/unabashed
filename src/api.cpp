@@ -114,7 +114,10 @@ enum : i32 {  // os_open flags
     W_BUILTIN  = LIBMODE ?  12<<W_SHIFT : 0,
     W_CONFIG   = LIBMODE ?  13<<W_SHIFT : 0,
 };
-enum : i32 { ST_OWN = OF_OWN };  // the same, for os_stat
+enum : i32 {  // os_stat: bit 0 follows links
+    ST_NOEXEC = 1<<1,  // attributes suffice: no execute bits, dev, ino or nlink
+    ST_OWN = OF_OWN,
+};
 
 enum : i32 {  // file types
     FT_NONE, FT_FILE, FT_DIR, FT_LINK, FT_FIFO, FT_CHAR, FT_BLOCK,
@@ -204,6 +207,7 @@ struct Rlimit {
     i64 soft;  // in the system's units, RL_INFINITY for none; compared
     i64 hard;  // unsigned, as rlim_t, so RL_INFINITY is the greatest
     i32 err;   // E_NOSYS: no such limit on this platform
+    i32 pad = 0;  // named, so set: process images hold these (Shell.rl)
 };
 
 struct SpawnFd {
@@ -231,6 +235,10 @@ struct Spawn {
     i32      crtslot; // Windows: handle slot width (4 or 8) for passing
                       // descriptors 3 and up in the CRT's lpReserved2
                       // blob, or 0 to pass only 0-2
+    b32      detach;  // Windows: it needs no console, nor does anything it
+                      // may start: it gets none if the shell has none
+    b32      cygwin;  // Windows: an MSYS2 or Cygwin program, which takes a
+                      // handle that can only append for one to read
     Rlimit  *rlimits; // the child's limits, RL_COUNT of them, or null
                       // to inherit the shell's (POSIX and the vos only)
     i32     *umask;   // the child's file mode mask, or null to inherit
@@ -415,6 +423,12 @@ static i32     os_unlink(Os *, Arena scratch, Str path);
 // Rename a file by absolute paths, replacing any file at to: an error,
 // or 0.
 static i32     os_rename(Os *, Arena scratch, Str from, Str to);
+// Make a directory by absolute path, its mode less the umask where there
+// are modes: an error (E_EXIST for anything there), or 0.
+static i32     os_mkdir(Os *, Arena scratch, Str path, i32 mode);
+// Set a file's access and modification times, in ns since the epoch,
+// following links: an error, or 0.
+static i32     os_utime(Os *, Arena scratch, Str path, i64 mtime);
 // A second handle to the same open file.
 static Handle  os_dup(Os *, Handle);
 static OsPipe  os_pipe(Os *);
@@ -433,7 +447,7 @@ static iz      os_pipecap(Os *);
 static iz      os_peek(Os *, Handle, u8 *, iz);
 // Reposition; whence is 0 (set), 1 (current) or 2 (end). -1 on error.
 static i64     os_seek(Os *, Handle, i64, i32 whence);
-static Stat    os_stat(Os *, Arena scratch, Str path, b32 follow);
+static Stat    os_stat(Os *, Arena scratch, Str path, i32 flags);
 // A symbolic link's target, as written in the link: null data when path
 // is no link, or where links cannot be read.
 static Str     os_readlink(Os *, Arena *, Str path);
@@ -453,6 +467,10 @@ static Tty     os_tty(Os *, Handle in, Handle out, i32 how);
 static b32     os_con(Os *, Handle out, ConOp *);
 // Directory entries in the platform's order, or null with *err set.
 static Dirent *os_list(Os *, Arena *, Str dir, i32 *err);
+// The spelling a directory dir holds for name, matched ignoring case,
+// without listing the directory. Null where the platform cannot say,
+// and the caller lists instead.
+static Str     os_casename(Os *, Arena *, Str dir, Str name);
 // The shell has entered directory dir (native form, as Spawn.cwd will
 // name it). A platform whose programs inherit a directory rather than
 // a name (POSIX) may hold it open, so that a program later started in
@@ -642,6 +660,16 @@ enum : i32 { E_HOST = 1<<16, NHOSTERR = 16 };
 static Str     lib_hosttext(i32 err);
 static i32     lib_hosterrno(i32 err);
 
+#if !UB_LIBRARY
+// The core calls these only under if constexpr (LIBMODE), which the
+// program build discards. Clang still checks those calls and wants a
+// definition for each static function, so the program build defines
+// them as stand-ins that are never called.
+static Str lib_hosttext(i32) { return {}; }
+static Str lib_root(Os *) { return {}; }
+static u64 lib_ttybits(Os *) { return 0; }
+#endif
+
 // The trace hook's (libhooks.cpp): lib_tracing says whether the host
 // wants it. lib_tracestart is simple command key starting in frame (its
 // argv expanded, in shell level, kind 1 builtin, 2 function, 3 program),
@@ -662,7 +690,7 @@ static void    lib_traceend(Os *, Arena, void *key, i32 status, b32 retracted);
 // An embedder may likewise fill its own, or copy one and replace
 // entries to hook or filter them.
 // The fibers, os_oom, sh_main, and fakes.cpp's own calls into the vos
-// (os_mkdir and the rest) are not in it.
+// (os_rmdir and the rest) are not in it.
 //
 // - Every entry is required.
 // - An implementation calls its own module directly (plt_*, vos_*), not
@@ -698,7 +726,11 @@ static void    lib_traceend(Os *, Arena, void *key, i32 status, b32 retracted);
 // 9: os_ready
 // 10: os_monotime
 // 11: os_access
-enum : i32 { OSVTABLE_VERSION = 11 };
+// 12: os_stat accepts ST_NOEXEC independently of the follow bit
+// 13: Spawn.detach
+// 14: os_mkdir, os_utime and Spawn.cygwin
+// 15: os_casename
+enum : i32 { OSVTABLE_VERSION = 15 };
 
 struct OsVtable {
     i32 version;  // the OSVTABLE_VERSION it implements
@@ -761,6 +793,9 @@ struct OsVtable {
     decltype(os_ready)      *ready;
     decltype(os_monotime)   *monotime;
     decltype(os_access)     *access;
+    decltype(os_mkdir)      *mkdir;
+    decltype(os_utime)      *utime;
+    decltype(os_casename)   *casename;
 };
 // Entry point, called by the platform after it fills in OsInfo. Given a
 // table of another OSVTABLE_VERSION, it writes a message to std[2]

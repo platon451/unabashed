@@ -61,6 +61,16 @@ static i32 os_unlink(Os *os, Arena scratch, Str path)
     return osvtable(os)->unlink(os, scratch, path);
 }
 
+static i32 os_mkdir(Os *os, Arena scratch, Str path, i32 mode)
+{
+    return osvtable(os)->mkdir(os, scratch, path, mode);
+}
+
+static i32 os_utime(Os *os, Arena scratch, Str path, i64 mtime)
+{
+    return osvtable(os)->utime(os, scratch, path, mtime);
+}
+
 static i32 os_rename(Os *os, Arena scratch, Str from, Str to)
 {
     return osvtable(os)->rename(os, scratch, from, to);
@@ -96,9 +106,9 @@ static i64 os_seek(Os *os, Handle h, i64 off, i32 whence)
     return osvtable(os)->seek(os, h, off, whence);
 }
 
-static Stat os_stat(Os *os, Arena scratch, Str path, b32 follow)
+static Stat os_stat(Os *os, Arena scratch, Str path, i32 flags)
 {
-    return osvtable(os)->stat(os, scratch, path, follow);
+    return osvtable(os)->stat(os, scratch, path, flags);
 }
 
 static Str os_readlink(Os *os, Arena *a, Str path)
@@ -129,6 +139,11 @@ static Tty os_tty(Os *os, Handle in, Handle out, i32 how)
 static b32 os_con(Os *os, Handle out, ConOp *op)
 {
     return osvtable(os)->con(os, out, op);
+}
+
+static Str os_casename(Os *os, Arena *a, Str dir, Str name)
+{
+    return osvtable(os)->casename(os, a, dir, name);
 }
 
 static Dirent *os_list(Os *os, Arena *a, Str dir, i32 *err)

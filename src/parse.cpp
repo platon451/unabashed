@@ -140,7 +140,13 @@ struct Node {
     b32    inlist;     // for/select had an explicit "in"
     i32    endline;    // N_SUBSHELL: the line of its ), which bash gives it
                        // N_FUNCDEF: the line declare -F gives it
+    i32    plain;      // N_SIMPLE: how plaincmd found it, 0 not plain
+    i32    nwords;     // and then its words
 };
+
+enum : i32 { PLAIN_ASSIGN = -1 };  // Node.plain: assignments alone
+
+static void plaincmd(Node *);  // exec.cpp
 
 
 // Tokens
@@ -335,7 +341,6 @@ struct Lexer {
     i32      lineno;
     b32      unquotedbs; // unquoted_backslash
     b32      heredocstring;  // reading a here-document from alias text
-    u8       dstack[64]; // open quoting delimiters, innermost last
     i32      ddepth;
     // Input read on demand: fill appends at least a line to src, and
     // returns false at the end of input
@@ -398,10 +403,7 @@ struct Lexer {
                          // function definition is given, and one kept
     i32      dlines[2];  // those of a parse of its own
 
-    Redir   *heredocs[HEREDOCMAX];
     i32      nheredoc;
-
-    struct { i32 token, lineno; } nest[NESTMAX];
     i32      ntop;
 
     // Options and environment
@@ -424,6 +426,11 @@ struct Lexer {
     byte    *stackfloor; // and the lowest address it may reach, if any:
                          // the shell's own limit, wherever the parse starts
     b32      overflow;   // the limit was hit
+
+    // Initialized on push. Keep these last: newlexer clears only the header.
+    u8       dstack[64]; // open quoting delimiters, innermost last
+    Redir   *heredocs[HEREDOCMAX];
+    struct { i32 token, lineno; } nest[NESTMAX];
 };
 
 static void   synerror(Lexer *);
@@ -3219,6 +3226,7 @@ static Node *parsecommand(Parser *p)
         s->line  = line;
         w->next  = s->words;
         s->words = w;
+        plaincmd(s);
         L->pst &= ~PST_REDIRLIST;
         return s;
     }
@@ -3227,6 +3235,7 @@ static Node *parsecommand(Parser *p)
     if (!s) {
         syntaxerror(p);
     }
+    plaincmd(s);
     L->pst &= ~PST_REDIRLIST;
     return s;
 }
@@ -3899,7 +3908,8 @@ struct Parsed {
 
 static Lexer *newlexer(Arena *a, Str src)
 {
-    Lexer *L = alloc<Lexer>(a);
+    Lexer *L = allocraw<Lexer>(a);
+    __builtin_memset((void *)L, 0, __builtin_offsetof(Lexer, dstack));
     L->a       = a;
     L->src     = src;
     L->ntop    = -1;
