@@ -104,7 +104,7 @@ jobs:
           EOF
           { echo builtin; ls results/shards | sed 's/^s\.//'; } | xargs -P 4 -L 1 bash results/one.sh
           cat results/*.log | tr -d '\r' >results/log.txt
-          grep -a '^FAIL' results/log.txt | sort >results/fail.txt
+          { grep -a '^FAIL' results/log.txt || true; } | sort >results/fail.txt
           head -80 results/fail.txt
           all=$(wc -l <results/all.txt)
           ran=$(awk '/^[0-9]+ specs,/ { n += $1 } END { print n+0 }' results/log.txt)
