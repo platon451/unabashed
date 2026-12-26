@@ -676,8 +676,9 @@ static i32 calldepth(Os *os, iz stack)
 // each feature that saved a little more state in them, to 1.6 KiB with
 // clang at -O2 and -Og alike. At -Og a level now takes 688 bytes
 // with clang (arm64), 1024 with GCC (arm64) and 1310 with GCC on x86-64
-// Windows, whose ABI saves ten xmm registers in a frame: GCC's limit
-// leaves it that room, still below the 1.6 KiB of before.
+// Windows, whose ABI saves ten xmm registers in a frame: GCC's limit,
+// and clang's there, leave it that room, still below the 1.6 KiB of
+// before.
 static void test_callstack(Test *t)
 {
     Os *os = t->os;
@@ -686,7 +687,7 @@ static void test_callstack(Test *t)
     i32 lo = calldepth(os, small);
     i32 hi = calldepth(os, large);
     iz per = hi>lo ? (large - small)/(hi - lo) : large;
-    #if __clang__
+    #if __clang__ && !_WIN32
     iz limit = 1024;
     #else
     iz limit = 1536;

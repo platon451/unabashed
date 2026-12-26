@@ -60,6 +60,12 @@ jobs:
           findstr /c:".CRT$X" results\headers.txt && exit /b 1
           dumpbin /nologo /dependents build-msvc\unabashed.exe
           build-msvc\unabashed.exe -c "echo $BASH_VERSION; x=$(echo sub); echo ${x^^}; (exit 3); echo $?"
+          if errorlevel 1 exit /b 1
+          rem Arithmetic at its recursion limit fits the real shell's stack
+          build-msvc\unabashed.exe t/exec/1059-arith-stack.sh >results\stack.txt 2>&1
+          type results\stack.txt
+          findstr /c:"Segmentation" results\stack.txt && exit /b 1
+          findstr /b /c:"nested 1" results\stack.txt || exit /b 1
 
       - uses: actions/upload-artifact@v5
         if: ${{ !cancelled() }}
