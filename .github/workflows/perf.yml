@@ -228,23 +228,28 @@ jobs:
                   exit bad || sfail || tfail || specs != all
               }' results/vos-full.txt | tee results/vos.txt
 
-      # t/win32 cases 014, 015 and 022 run busybox sh, which w64devkit's
-      # BusyBox lacks
+      # For cases 014, 015 and 022 alone. Its host refuses some runners, so
+      # the first to get it caches it for the others.
+      - name: BusyBox from the cache
+        id: busybox
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/busybox
+          key: busybox-w64-FRP-6354-g5f09fb446
       - name: Get a full BusyBox
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.busybox.outputs.cache-hit != 'true' }}
         continue-on-error: true
         shell: pwsh
         run: |
-          $dir = Join-Path $env:RUNNER_TEMP 'busybox'
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          $exe = Join-Path $dir 'busybox.exe'
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'busybox-download.exe'
           Invoke-WebRequest 'https://frippery.org/files/busybox/busybox-w64-FRP-6354-g5f09fb446.exe' -OutFile $exe
           $want = '95343c871869cc0ab57ecec26b2f9af0370eb9c954f7e5ddd017163e4e0d09a0'
-          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $want) {
-              Remove-Item $exe
-              throw 'BusyBox checksum mismatch'
-          }
-          "BUSYBOX_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $want) { throw 'BusyBox checksum mismatch' }
+          # The directory only now: an empty one would be cached
+          $dir = Join-Path $env:RUNNER_TEMP 'busybox'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Move-Item $exe (Join-Path $dir 'busybox.exe')
 
       - name: Run t/win32, baseline and current
         id: win32
@@ -254,9 +259,7 @@ jobs:
         run: |
           set -uo pipefail
           export PATH="$(cygpath -u "$W64"):$PATH"
-          if [ -n "${BUSYBOX_DIR:-}" ]; then
-              export PATH="$(cygpath -u "$BUSYBOX_DIR"):$PATH"
-          fi
+          export PATH="$(cygpath -u "$RUNNER_TEMP")/busybox:$PATH"
           root=$(cygpath -m "$GITHUB_WORKSPACE")
           status=0
           for side in before after; do
