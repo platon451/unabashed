@@ -68,6 +68,28 @@ extern "C" void *memset(void *dst, i32 c, uz len)
         }
         return dst;
     }
+#if __clang__
+    // On AMD family 25 model 1, rep stosb costs clang-cl's build some
+    // 10 us per pipeline (bench b8 +40%). GCC's gains nothing from this.
+    if (len <= 4096) {
+        u8 *tail   = d + len - 16;
+        uz  blocks = (len - 1) >> 4;
+        u64 fill   = 0x0101010101010101u * (u8)c;
+        __asm volatile (
+            "movq       %3, %%xmm0\n"
+            "punpcklqdq %%xmm0, %%xmm0\n"
+            "1: movups  %%xmm0, (%0)\n"
+            "add        $16, %0\n"
+            "dec        %1\n"
+            "jnz        1b\n"
+            "movups     %%xmm0, (%2)\n"
+            : "+r"(d), "+r"(blocks)
+            : "r"(tail), "r"(fill)
+            : "xmm0", "memory", "cc"
+        );
+        return dst;
+    }
+#endif
     __asm volatile ("rep stosb" : "+D"(d), "+c"(len) : "a"(c) : "memory");
     return dst;
 }
