@@ -164,6 +164,7 @@ struct JmpBuf { void *r[32]; };
 extern "C" [[gnu::returns_twice]] i32 jmpsetasm(JmpBuf *) asm("jmpsetasm");
 extern "C" [[noreturn]] void jmpbackasm(JmpBuf *) asm("jmpbackasm");
 asm (
+    "        .att_syntax\n"  // clang-cl starts in Intel's
     "        .text\n"
     "        .p2align 4\n"
     "jmpsetasm:\n"
