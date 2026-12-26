@@ -1,0 +1,230 @@
+# The whole benchmark suite for the shell as GCC (w64devkit), cl.exe and
+# clang-cl build it, all at -O2 from one commit. Each job measures the
+# three on its own runner: compare within a job only. The report job's
+# summary has the tables. Runs on a push to msvc that changes this file,
+# and by hand once it is on the default branch.
+name: compilers
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [msvc]
+    paths: [.github/workflows/compilers.yml]
+
+permissions:
+  contents: read
+
+env:
+  GITBASH: C:/Program Files/Git/usr/bin/bash.exe
+  W64VERSION: 2.12.1
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: cl.exe and clang-cl
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -prerelease -products * -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          set "PATH=%VS%\VC\Tools\Llvm\x64\bin;%PATH%"
+          mkdir out\cl out\clangcl out\gcc
+          cl 2>&1 | findstr Version >out\info.txt
+          clang-cl --version | findstr version >>out\info.txt
+          cmake -B b1 -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl || exit /b 1
+          cmake --build b1 --target unabashed || exit /b 1
+          cmake -B b2 -G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl || exit /b 1
+          cmake --build b2 --target unabashed || exit /b 1
+          copy b1\unabashed.exe out\cl\bash.exe
+          copy b2\unabashed.exe out\clangcl\bash.exe
+      - name: GCC, and w64devkit for the other jobs
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o kit.7z.exe "https://github.com/skeeto/w64devkit/releases/download/v$W64VERSION/w64devkit-x64-$W64VERSION.7z.exe"
+          7z x kit.7z.exe "-o$RUNNER_TEMP" -y >/dev/null
+          export PATH="$(cygpath -u "$RUNNER_TEMP")/w64devkit/bin:$PATH"
+          gcc -nostartfiles -fno-exceptions -O2 -s -o out/gcc/bash.exe main_win32.cpp
+          g++ -std=c++20 -municode -O2 -s -o out/argv.exe tools/argv.cpp
+          gcc --version | head -n 1 >>out/info.txt
+          echo "commit $(git rev-parse --short HEAD)" >>out/info.txt
+          for c in gcc cl clangcl; do
+              echo "$c $(stat -c %s out/$c/bash.exe) bytes" >>out/info.txt
+              out/$c/bash.exe -c '(exit 3); [ $? = 3 ] && echo ok'
+          done
+          cat out/info.txt
+      - uses: actions/upload-artifact@v5
+        with:
+          name: shells
+          path: out/
+
+  # Twice, on two machines: what shows in one alone is noise
+  throughput:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: shells
+          path: bin
+      - name: bench/run
+        shell: bash
+        env:
+          BENCH: b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16 b17 b18 p1 p2 p3 p4 p5 p6
+        run: |
+          set -euo pipefail
+          mkdir results
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          curl -fsSL --retry 3 -o "$temp/kit.7z.exe" "https://github.com/skeeto/w64devkit/releases/download/v$W64VERSION/w64devkit-x64-$W64VERSION.7z.exe"
+          7z x "$temp/kit.7z.exe" "-o$RUNNER_TEMP" -y >/dev/null
+          export PATH="$temp/w64devkit/bin:$PATH"
+          git clone -q --depth 1 https://github.com/scop/bash-completion "$temp/bash-completion"
+          mkdir "$temp/argv"; cp bin/argv.exe "$temp/argv/"
+          export BASH_COMPLETION="$(cygpath -m "$temp/bash-completion")/bash_completion"
+          export BENCH_ARGV="$temp/argv"
+          root=$(cygpath -m "$GITHUB_WORKSPACE")/bin
+          g=$root/gcc/bash.exe c=$root/cl/bash.exe k=$root/clangcl/bash.exe
+          for r in 1 2; do
+              sh bench/run "$g" "$c" "$k"
+              sh bench/run "$c" "$k" "$g"
+              sh bench/run "$k" "$g" "$c"
+          done 2>&1 | tee results/run-${{ matrix.machine }}.txt
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: throughput-${{ matrix.machine }}
+          path: results/
+
+  agent:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: shells
+          path: bin
+      - name: bench/agent
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir results
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          curl -fsSL --retry 3 -o "$temp/kit.7z.exe" "https://github.com/skeeto/w64devkit/releases/download/v$W64VERSION/w64devkit-x64-$W64VERSION.7z.exe"
+          7z x "$temp/kit.7z.exe" "-o$RUNNER_TEMP" -y >/dev/null
+          export PATH="$temp/w64devkit/bin:$PATH"
+          root=$(cygpath -m "$GITHUB_WORKSPACE")/bin
+          work=$(cygpath -m "$RUNNER_TEMP")/ub-bench
+          for pass in 1 2; do
+              for s in "$root/gcc/bash.exe" "$root/cl/bash.exe" "$root/clangcl/bash.exe" "$GITBASH"; do
+                  echo "== pass $pass: $s"
+                  sh bench/agent/run -n 5 -d "$root/gcc/bash.exe" "$work" "$s"
+              done
+          done 2>&1 | tee results/agent.txt
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: agent
+          path: results/
+
+  forms:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        console: [inherit, none]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: shells
+          path: bin
+      - name: bench/bash_bench.py
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          mkdir results | Out-Null
+          $root = $env:GITHUB_WORKSPACE
+          $env:PATH = "$(Split-Path $env:GITBASH);$env:PATH"
+          python bench/bash_bench.py --repo $root --git $env:GITBASH `
+            --shell "gcc=$root\bin\gcc\bash.exe" --shell "cl=$root\bin\cl\bash.exe" `
+            --shell "clangcl=$root\bin\clangcl\bash.exe" `
+            --only git-lean,gcc,cl,clangcl --baseline gcc --runs 10 `
+            --console ${{ matrix.console }} `
+            --out results/bash_bench 2>&1 | Tee-Object -FilePath results/forms-${{ matrix.console }}.txt
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: forms-${{ matrix.console }}
+          path: results/
+
+  report:
+    needs: [build, throughput, agent, forms]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: in
+      - name: Report
+        run: |
+          python3 - <<'EOF'
+          import glob, math, re, statistics
+          def read(pattern):
+              for name in sorted(glob.glob('in/' + pattern)):
+                  data = open(name, 'rb').read()
+                  yield data.decode('utf-16' if data[:2] == b'\xff\xfe' else 'utf-8', 'replace')
+          shells = ['gcc', 'cl', 'clangcl']
+          out = ['# GCC, cl.exe and clang-cl', '', '```', *read('shells/info.txt'), '```']
+          for i, text in enumerate(read('throughput-*/run-*.txt'), 1):
+              t, ratios = {}, {'cl': [], 'clangcl': []}
+              out += ['', '## bench/run, machine %d: median seconds of 6' % i, '']
+              for line in text.splitlines():
+                  if 'output differs' in line:
+                      out += ['- **' + line.strip() + '**']
+                  m = re.match(r'(\w+)\s+\S*/bin/(\w+)/bash\.exe\s+([\d.]+)s$', line.strip())
+                  if m:
+                      t.setdefault(m[1], {}).setdefault(m[2], []).append(float(m[3]))
+              out += ['', '| benchmark | gcc | cl | | clang-cl | |', '|---|---:|---:|---:|---:|---:|']
+              for name, v in t.items():
+                  if any(s not in v for s in shells):
+                      continue
+                  g, c, k = (statistics.median(v[s]) for s in shells)
+                  row = [name, '%.2f' % g]
+                  for s, x in (('cl', c), ('clangcl', k)):
+                      row += ['%.2f' % x, '%+.0f%%' % ((x/g-1)*100) if g else '-']
+                      if g and x:
+                          ratios[s].append(x/g)
+                  out.append('| ' + ' | '.join(row) + ' |')
+              mean = {s: '%+.1f%%' % ((math.exp(statistics.mean(map(math.log, r)))-1)*100)
+                      for s, r in ratios.items() if r}
+              out.append('| **geometric mean** | | | %s | | %s |' % (mean.get('cl', '-'), mean.get('clangcl', '-')))
+          for title, pattern in (('bench/agent, ms per command', 'agent/agent.txt'),
+                                 ('bash_bench.py, console', 'forms-inherit/forms-*.txt'),
+                                 ('bash_bench.py, no console', 'forms-none/forms-*.txt')):
+              out += ['', '## ' + title, '', '```', *read(pattern), '```']
+          open('report.md', 'w').write('\n'.join(out) + '\n')
+          EOF
+          cat report.md >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: report
+          path: report.md
